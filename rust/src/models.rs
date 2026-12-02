@@ -191,6 +191,8 @@ pub struct PendingSyncOp {
     pub item: MediaItem,
     pub rating: Option<i32>,
     pub attempts: u32,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,7 +242,7 @@ impl ThemePreset {
             ThemePreset::AuroraPrism => "Nocturne emerald-slate glass with prism teal & champagne gold",
             ThemePreset::MidnightNebula => "Obsidian cosmos with electric violet & icy cyan glass",
             ThemePreset::CrimsonVelvet => "Dark screening-room ruby with warm coral & amber light",
-            ThemePreset::ObsidianGold => "Pure 4K OLED blackout with warm champagne & bronze",
+            ThemePreset::ObsidianGold => "Pure OLED blackout with warm champagne & bronze",
             ThemePreset::ArcticSapphire => "Deep glacial navy with crisp sky blue & periwinkle",
             ThemePreset::TitaniumNeon => "Smoked dark titanium with magenta & cyan refraction",
         }
@@ -429,10 +431,10 @@ impl SwipeControlScheme {
     pub fn description(self) -> &'static str {
         match self {
             SwipeControlScheme::ThreeWayRemote => {
-                "Right: Watchlist · Up: Watched · Left: Pass · Down: Undo · OK: Details & 4K Trailer"
+                "Right: Watchlist · Up: Watched · Left: Pass · Down: Undo · OK: Details & Trailer"
             }
             SwipeControlScheme::SplitLeftRight => {
-                "Right: Watched · Left: Watchlist · Down: Pass · OK: Details & 4K Trailer"
+                "Right: Watched · Left: Watchlist · Down: Pass · OK: Details & Trailer"
             }
             SwipeControlScheme::ButtonDock => {
                 "Standard D-Pad navigation across the action pills below the synopsis"
@@ -460,7 +462,7 @@ impl VideoQuality {
     }
     pub fn label(self) -> &'static str {
         match self {
-            VideoQuality::Uhd2160p => "4K Ultra HD",
+            VideoQuality::Uhd2160p => "2160p",
             VideoQuality::Qhd1440p => "1440p",
             VideoQuality::Fhd1080p => "1080p",
             VideoQuality::Auto => "Auto",
@@ -551,6 +553,7 @@ impl FontPairing {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub theme_preset: ThemePreset,
     pub font_pairing: FontPairing,
@@ -582,6 +585,7 @@ impl Default for AppSettings {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StoredCredentials {
     pub trakt_client_id: String,
     pub trakt_client_secret: String,
@@ -600,6 +604,7 @@ pub struct StoredCredentials {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedState {
     pub settings: AppSettings,
     pub credentials: StoredCredentials,

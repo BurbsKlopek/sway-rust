@@ -1,12 +1,27 @@
 use crate::bridge::url_encode;
 use crate::models::{ExternalIds, FeedCategory, MediaItem, MediaType};
+use chrono::Datelike;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::Read;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const CINEMETA_BASE: &str = "https://v3-cinemeta.strem.io";
 const KITSU_BASE: &str = "https://anime-kitsu.strem.fun";
-const USER_AGENT: &str = "SwayRust/1.0.0 (Android TV 12; 4K)";
+const USER_AGENT: &str = concat!("SwayRust/", env!("CARGO_PKG_VERSION"), " (Android TV; OpenGL ES 3.0)");
+const MAX_YT_HTML_BYTES: u64 = 2 * 1024 * 1024;
+
+type SeedEntry = (
+    &'static str,
+    MediaType,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+    &'static str,
+);
 
 pub const SUPPORTED_GENRES: [&str; 12] = [
     "All",
@@ -23,31 +38,182 @@ pub const SUPPORTED_GENRES: [&str; 12] = [
     "Documentary",
 ];
 
+static SHARED_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static NO_REDIRECT_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+pub fn shared_http_agent() -> &'static ureq::Agent {
+    SHARED_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(15))
+            .timeout_write(Duration::from_secs(15))
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(6)
+            .user_agent(USER_AGENT)
+            .build()
+    })
+}
+
+pub fn no_redirect_http_agent() -> &'static ureq::Agent {
+    NO_REDIRECT_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(20))
+            .timeout_connect(Duration::from_secs(10))
+            .timeout_read(Duration::from_secs(15))
+            .timeout_write(Duration::from_secs(15))
+            .max_idle_connections(16)
+            .max_idle_connections_per_host(6)
+            .user_agent(USER_AGENT)
+            .build()
+    })
+}
+
+pub fn read_json_bounded(resp: ureq::Response, max_bytes: u64) -> Result<Value, String> {
+    if let Some(cl) = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if cl > max_bytes {
+            return Err(format!("JSON response exceeds {max_bytes} byte limit"));
+        }
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(65_536) as usize);
+    resp.into_reader()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Read error: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("JSON response exceeds {max_bytes} byte limit"));
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("JSON parse error: {e}"))
+}
+
+pub fn is_valid_imdb_id(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 3
+        && t.len() <= 20
+        && t.starts_with("tt")
+        && t[2..].bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn is_valid_slug_segment(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.len() <= 128
+        && !t.contains("..")
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn is_safe_public_https_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() > 2048 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if authority.starts_with('[') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty() || !host_lower.contains('.') {
+        return false;
+    }
+    if host_lower.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".lan")
+        || host_lower.ends_with(".home")
+        || host_lower.ends_with(".arpa")
+    {
+        return false;
+    }
+    host_lower
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+pub fn get_safe_public_https(url: &str, max_redirects: usize) -> Result<ureq::Response, String> {
+    let mut cur = url.trim().to_string();
+    let agent = no_redirect_http_agent();
+    for _ in 0..=max_redirects {
+        if !is_safe_public_https_url(&cur) {
+            return Err("Blocked unsafe or non-HTTPS URL".into());
+        }
+        let resp = agent.get(&cur).call().map_err(|e| format!("HTTP error: {e}"))?;
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .header("Location")
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .ok_or_else(|| "Redirect missing Location".to_string())?;
+            if !is_safe_public_https_url(loc) {
+                return Err("Blocked redirect to unsafe target".into());
+            }
+            cur = loc.to_string();
+            continue;
+        }
+        if (200..300).contains(&status) {
+            return Ok(resp);
+        }
+        return Err(format!("Unexpected HTTP status {status}"));
+    }
+    Err("Too many redirects".into())
+}
+
 pub fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(15))
-        .timeout_write(Duration::from_secs(15))
-        .user_agent(USER_AGENT)
-        .build()
+    shared_http_agent().clone()
+}
+
+fn current_calendar_year() -> i32 {
+    chrono::Utc::now().year().max(2025)
 }
 
 pub fn metahub_poster(imdb: Option<&str>) -> String {
-    match imdb.filter(|s| !s.trim().is_empty()) {
+    match imdb.map(str::trim).filter(|s| is_valid_imdb_id(s)) {
         Some(id) => format!("https://images.metahub.space/poster/large/{id}/img"),
         None => String::new(),
     }
 }
 
 pub fn metahub_backdrop(imdb: Option<&str>) -> String {
-    match imdb.filter(|s| !s.trim().is_empty()) {
+    match imdb.map(str::trim).filter(|s| is_valid_imdb_id(s)) {
         Some(id) => format!("https://images.metahub.space/background/large/{id}/img"),
         None => String::new(),
     }
 }
 
 pub fn metahub_logo(imdb: Option<&str>) -> Option<String> {
-    imdb.filter(|s| !s.trim().is_empty())
+    imdb.map(str::trim)
+        .filter(|s| is_valid_imdb_id(s))
         .map(|id| format!("https://images.metahub.space/logo/medium/{id}/img"))
 }
 
@@ -100,23 +266,23 @@ pub fn search_catalog(query: &str, media_type: MediaType) -> Vec<MediaItem> {
         return Vec::new();
     }
     let enc = url_encode(trimmed);
-    let agent = http_agent();
+    let agent = shared_http_agent();
 
     if media_type == MediaType::Anime {
         let kitsu = fetch_stremio_metas(
-            &agent,
+            agent,
             &format!("{KITSU_BASE}/catalog/anime/kitsu-anime-list/search={enc}.json"),
             MediaType::Anime,
-            "Anime · 4K",
+            "Anime",
         );
         if !kitsu.is_empty() {
             return kitsu;
         }
         return fetch_stremio_metas(
-            &agent,
+            agent,
             &format!("{CINEMETA_BASE}/catalog/series/top/search={enc}.json"),
             MediaType::Anime,
-            "Anime · 4K",
+            "Anime",
         );
     }
 
@@ -126,24 +292,24 @@ pub fn search_catalog(query: &str, media_type: MediaType) -> Vec<MediaItem> {
         "series"
     };
     fetch_stremio_metas(
-        &agent,
+        agent,
         &format!("{CINEMETA_BASE}/catalog/{seg}/top/search={enc}.json"),
         media_type,
-        "IMDb · 4K",
+        "IMDb",
     )
 }
 
 pub fn enrich_item_details(item: &MediaItem) -> Option<MediaItem> {
     let imdb = item.ids.imdb.as_deref().filter(|s| s.starts_with("tt"))?;
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let seg = if item.media_type == MediaType::Movie {
         "movie"
     } else {
         "series"
     };
-    fetch_cinemeta_meta(&agent, item, imdb, seg).or_else(|| {
+    fetch_cinemeta_meta(agent, item, imdb, seg).or_else(|| {
         if item.media_type == MediaType::Anime {
-            fetch_cinemeta_meta(&agent, item, imdb, "movie")
+            fetch_cinemeta_meta(agent, item, imdb, "movie")
         } else {
             None
         }
@@ -187,7 +353,7 @@ pub fn resolve_trailer_youtube_id(item: &MediaItem) -> Option<String> {
         "https://www.youtube.com/results?search_query={}",
         url_encode(&q)
     );
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let resp = agent
         .get(&url)
         .set(
@@ -197,22 +363,32 @@ pub fn resolve_trailer_youtube_id(item: &MediaItem) -> Option<String> {
         .set("Accept-Language", "en-US,en;q=0.9")
         .call()
         .ok()?;
-    let html = resp.into_string().ok()?;
+    let mut raw = Vec::with_capacity(65_536);
+    resp.into_reader()
+        .take(MAX_YT_HTML_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let html = String::from_utf8_lossy(&raw);
     extract_first_video_id(&html)
 }
 
-fn extract_first_video_id(html: &str) -> Option<String> {
+pub(crate) fn extract_first_video_id(html: &str) -> Option<String> {
     let needle = "\"videoId\":\"";
     let mut rest = html;
     while let Some(pos) = rest.find(needle) {
         let after = &rest[pos + needle.len()..];
-        if after.len() >= 12 && after.as_bytes()[11] == b'"' {
-            let cand = &after[..11];
-            if is_valid_youtube_id(cand) {
-                return Some(cand.to_string());
-            }
+        if after.len() >= 12
+            && after.as_bytes()[11] == b'"'
+            && after.as_bytes()[..11]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        {
+            return Some(after[..11].to_string());
         }
-        rest = &after[1..];
+        let Some(ch) = after.chars().next() else {
+            break;
+        };
+        rest = &after[ch.len_utf8()..];
     }
     None
 }
@@ -223,8 +399,12 @@ fn fetch_cinemeta_meta(
     imdb: &str,
     seg: &str,
 ) -> Option<MediaItem> {
+    if !is_valid_imdb_id(imdb) {
+        return None;
+    }
     let url = format!("{CINEMETA_BASE}/meta/{seg}/{imdb}.json");
-    let root: Value = agent.get(&url).call().ok()?.into_json().ok()?;
+    let resp = agent.get(&url).call().ok()?;
+    let root = read_json_bounded(resp, 4 * 1024 * 1024).ok()?;
     let meta = root.get("meta")?;
     let parsed = parse_stremio_meta(meta, item.media_type, &item.source_badge)?;
     if parsed.ids.imdb.as_deref().is_some_and(|id| id != imdb) {
@@ -332,7 +512,7 @@ fn build_cinemeta_urls(
     match category {
         FeedCategory::NewReleases => {
             if !has_genre {
-                let current_year = 2026usize;
+                let current_year = current_calendar_year() as usize;
                 if page_index == 0 {
                     vec![
                         format!("{CINEMETA_BASE}/catalog/{seg}/year.json"),
@@ -419,6 +599,38 @@ fn build_anime_urls(category: FeedCategory, page_index: usize) -> Vec<String> {
     }
 }
 
+fn fetch_urls_deduped(urls: Vec<String>, media_type: MediaType, badge: &str) -> Vec<MediaItem> {
+    if urls.is_empty() {
+        return Vec::new();
+    }
+    let agent = shared_http_agent();
+    let batches: Vec<Vec<MediaItem>> = if urls.len() == 1 {
+        vec![fetch_stremio_metas(agent, &urls[0], media_type, badge)]
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = urls
+                .iter()
+                .map(|url| s.spawn(move || fetch_stremio_metas(agent, url, media_type, badge)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        })
+    };
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for batch in batches {
+        for item in batch {
+            if seen.insert(item.id.clone()) {
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
 fn fetch_cinemeta_catalog(
     media_type: MediaType,
     category: FeedCategory,
@@ -426,19 +638,7 @@ fn fetch_cinemeta_catalog(
     page_index: usize,
 ) -> Vec<MediaItem> {
     let urls = build_cinemeta_urls(media_type, category, genre, page_index);
-    if urls.is_empty() {
-        return Vec::new();
-    }
-    let agent = http_agent();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for url in urls {
-        for item in fetch_stremio_metas(&agent, &url, media_type, "IMDb · 4K") {
-            if seen.insert(item.id.clone()) {
-                out.push(item);
-            }
-        }
-    }
+    let mut out = fetch_urls_deduped(urls, media_type, "IMDb");
     if category == FeedCategory::NewReleases && genre != "All" && !genre.trim().is_empty() {
         out.sort_by_key(|b| std::cmp::Reverse(extract_latest_year(&b.year)));
     }
@@ -447,20 +647,7 @@ fn fetch_cinemeta_catalog(
 
 fn fetch_anime_catalog(category: FeedCategory, page_index: usize) -> Vec<MediaItem> {
     let urls = build_anime_urls(category, page_index);
-    if urls.is_empty() {
-        return Vec::new();
-    }
-    let agent = http_agent();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for url in urls {
-        for item in fetch_stremio_metas(&agent, &url, MediaType::Anime, "Anime · 4K") {
-            if seen.insert(item.id.clone()) {
-                out.push(item);
-            }
-        }
-    }
-    out
+    fetch_urls_deduped(urls, MediaType::Anime, "Anime")
 }
 
 fn fetch_stremio_metas(
@@ -472,7 +659,7 @@ fn fetch_stremio_metas(
     let Ok(resp) = agent.get(url).call() else {
         return Vec::new();
     };
-    let Ok(root) = resp.into_json::<Value>() else {
+    let Ok(root) = read_json_bounded(resp, 4 * 1024 * 1024) else {
         return Vec::new();
     };
     let Some(metas) = root.get("metas").and_then(|m| m.as_array()) else {
@@ -480,6 +667,7 @@ fn fetch_stremio_metas(
     };
     metas
         .iter()
+        .take(200)
         .filter_map(|elem| parse_stremio_meta(elem, media_type, badge))
         .collect()
 }
@@ -516,8 +704,8 @@ fn parse_stremio_meta(obj: &Value, media_type: MediaType, badge: &str) -> Option
     let title = opt_str(obj, "name")?;
     let raw_id = opt_str(obj, "id");
     let imdb = opt_str(obj, "imdb_id")
-        .filter(|s| s.starts_with("tt"))
-        .or_else(|| raw_id.clone().filter(|s| s.starts_with("tt")));
+        .filter(|s| is_valid_imdb_id(s))
+        .or_else(|| raw_id.clone().filter(|s| is_valid_imdb_id(s)));
     let tvdb = opt_i64(obj, "tvdb_id");
     let tmdb = opt_i64(obj, "moviedb_id");
     let slug = opt_str(obj, "slug").or_else(|| raw_id.filter(|s| !s.starts_with("tt")));
@@ -528,7 +716,7 @@ fn parse_stremio_meta(obj: &Value, media_type: MediaType, badge: &str) -> Option
     let imdb_rating = opt_str(obj, "imdbRating").unwrap_or_default();
     let runtime = opt_str(obj, "runtime").unwrap_or_default();
     let status = opt_str(obj, "status").unwrap_or_default();
-    let overview = opt_str(obj, "description").unwrap_or_default();
+    let overview = truncate_chars(&opt_str(obj, "description").unwrap_or_default(), 2_000);
     let awards = opt_str(obj, "awards");
 
     let mut genres = str_list(obj, "genres", 8);
@@ -570,8 +758,12 @@ fn parse_stremio_meta(obj: &Value, media_type: MediaType, badge: &str) -> Option
         }
     }
 
-    let raw_poster = opt_str(obj, "poster").unwrap_or_default();
-    let raw_bg = opt_str(obj, "background").unwrap_or_default();
+    let raw_poster = opt_str(obj, "poster")
+        .filter(|u| is_safe_public_https_url(u))
+        .unwrap_or_default();
+    let raw_bg = opt_str(obj, "background")
+        .filter(|u| is_safe_public_https_url(u))
+        .unwrap_or_default();
     let poster_url = if imdb.is_some() {
         metahub_poster(imdb.as_deref())
     } else {
@@ -587,7 +779,7 @@ fn parse_stremio_meta(obj: &Value, media_type: MediaType, badge: &str) -> Option
     let logo_url = if imdb.is_some() {
         metahub_logo(imdb.as_deref())
     } else {
-        opt_str(obj, "logo")
+        opt_str(obj, "logo").filter(|u| is_safe_public_https_url(u))
     };
 
     let ids = ExternalIds {
@@ -621,7 +813,7 @@ fn parse_stremio_meta(obj: &Value, media_type: MediaType, badge: &str) -> Option
     })
 }
 
-fn extract_latest_year(year_str: &str) -> i32 {
+pub(crate) fn extract_latest_year(year_str: &str) -> i32 {
     let mut best = 0i32;
     let bytes = year_str.as_bytes();
     if bytes.len() >= 4 {
@@ -638,13 +830,13 @@ fn extract_latest_year(year_str: &str) -> i32 {
         }
     }
     if best > 0 && (year_str.trim_end().ends_with('–') || year_str.trim_end().ends_with('-')) {
-        best = best.max(2026);
+        best = best.max(current_calendar_year());
     }
     best
 }
 
 pub fn fallback_seed_deck(media_type: MediaType) -> Vec<MediaItem> {
-    let seeds: &[(&str, MediaType, &str, &str, &str, &[&str], &str, &str)] = &[
+    let seeds: &[SeedEntry] = &[
         (
             "tt11280740",
             MediaType::Show,
@@ -835,7 +1027,7 @@ pub fn fallback_seed_deck(media_type: MediaType) -> Vec<MediaItem> {
                 logo_url: metahub_logo(Some(imdb)),
                 trailer_youtube_id: Some(trailer.to_string()),
                 ids,
-                source_badge: "Curated 4K".to_string(),
+                source_badge: "Curated".to_string(),
             }
         })
         .collect()

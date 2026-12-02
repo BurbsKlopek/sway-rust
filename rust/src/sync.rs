@@ -1,5 +1,8 @@
 use crate::bridge::url_encode;
-use crate::catalog::{http_agent, is_valid_youtube_id, metahub_backdrop, metahub_logo, metahub_poster};
+use crate::catalog::{
+    is_valid_imdb_id, is_valid_slug_segment, is_valid_youtube_id, metahub_backdrop, metahub_logo,
+    metahub_poster, read_json_bounded, shared_http_agent, truncate_chars,
+};
 use crate::models::{
     DeviceAuthSession, ExternalIds, FeedCategory, MediaItem, MediaType, PendingSyncOp, SwipeAction,
     SyncOpType, SyncProvider, TrackedEntry,
@@ -10,6 +13,12 @@ use std::collections::HashMap;
 
 const TRAKT_BASE: &str = "https://api.trakt.tv";
 const SIMKL_BASE: &str = "https://api.simkl.com";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_AUTH_JSON_BYTES: u64 = 512 * 1024;
+const MAX_DISCOVERY_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SYNC_JSON_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DISCOVERY_ITEMS: usize = 60;
+const MAX_SYNC_ITEMS: usize = 5_000;
 
 #[derive(Debug, Clone)]
 pub enum PollTokenResult {
@@ -31,7 +40,7 @@ pub fn trakt_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
     if cid.is_empty() {
         return Err("Enter your Trakt Client ID & Secret first (scan the Phone Companion QR!).".into());
     }
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let resp = agent
         .post(&format!("{TRAKT_BASE}/oauth/device/code"))
         .set("Content-Type", "application/json")
@@ -40,8 +49,7 @@ pub fn trakt_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
         .send_json(json!({ "client_id": cid }))
         .map_err(|e| format!("Trakt device code error: {e}"))?;
 
-    let obj: Value = resp
-        .into_json()
+    let obj: Value = read_json_bounded(resp, MAX_AUTH_JSON_BYTES)
         .map_err(|e| format!("Invalid Trakt JSON: {e}"))?;
     let user_code = obj
         .get("user_code")
@@ -56,6 +64,7 @@ pub fn trakt_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
     let verification_url = obj
         .get("verification_url")
         .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://trakt.tv/"))
         .unwrap_or("https://trakt.tv/activate")
         .to_string();
     let expires_in_sec = obj
@@ -82,7 +91,7 @@ pub fn trakt_poll_device_token(
 ) -> PollTokenResult {
     let cid = client_id.trim();
     let sec = client_secret.trim();
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let res = agent
         .post(&format!("{TRAKT_BASE}/oauth/device/token"))
         .set("Content-Type", "application/json")
@@ -96,7 +105,7 @@ pub fn trakt_poll_device_token(
 
     match res {
         Ok(resp) => {
-            if let Ok(obj) = resp.into_json::<Value>() {
+            if let Ok(obj) = read_json_bounded(resp, MAX_AUTH_JSON_BYTES) {
                 let access_token = obj
                     .get("access_token")
                     .and_then(|v| v.as_str())
@@ -129,8 +138,29 @@ pub fn trakt_poll_device_token(
     }
 }
 
+pub fn trakt_revoke_token(client_id: &str, client_secret: &str, token: &str) -> bool {
+    let cid = client_id.trim();
+    let sec = client_secret.trim();
+    let tok = token.trim();
+    if cid.is_empty() || sec.is_empty() || tok.is_empty() {
+        return false;
+    }
+    let agent = shared_http_agent();
+    agent
+        .post(&format!("{TRAKT_BASE}/oauth/revoke"))
+        .set("Content-Type", "application/json")
+        .set("trakt-api-version", "2")
+        .set("trakt-api-key", cid)
+        .send_json(json!({
+            "token": tok,
+            "client_id": cid,
+            "client_secret": sec,
+        }))
+        .is_ok()
+}
+
 pub fn trakt_fetch_username(client_id: &str, access_token: &str) -> Option<String> {
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let resp = agent
         .get(&format!("{TRAKT_BASE}/users/settings"))
         .set("Content-Type", "application/json")
@@ -139,7 +169,7 @@ pub fn trakt_fetch_username(client_id: &str, access_token: &str) -> Option<Strin
         .set("Authorization", &format!("Bearer {}", access_token.trim()))
         .call()
         .ok()?;
-    let root: Value = resp.into_json().ok()?;
+    let root: Value = read_json_bounded(resp, MAX_AUTH_JSON_BYTES).ok()?;
     root.get("user")
         .and_then(|u| u.get("username"))
         .and_then(|v| v.as_str())
@@ -147,47 +177,69 @@ pub fn trakt_fetch_username(client_id: &str, access_token: &str) -> Option<Strin
 }
 
 pub fn trakt_fetch_remote_library(client_id: &str, access_token: &str) -> Vec<TrackedEntry> {
-    let agent = http_agent();
-    let mut map: HashMap<String, TrackedEntry> = HashMap::new();
+    let agent = shared_http_agent();
+    let cid = client_id.trim();
+    let auth_header = format!("Bearer {}", access_token.trim());
     let now_ms = Utc::now().timestamp_millis();
 
-    for (endpoint, mt, act) in [
+    let endpoints = [
         ("/sync/watchlist/shows", MediaType::Show, SwipeAction::ToWatch),
         ("/sync/watchlist/movies", MediaType::Movie, SwipeAction::ToWatch),
         ("/sync/watched/shows", MediaType::Show, SwipeAction::Watched),
         ("/sync/watched/movies", MediaType::Movie, SwipeAction::Watched),
-    ] {
-        let Ok(resp) = agent
-            .get(&format!("{TRAKT_BASE}{endpoint}"))
-            .set("Content-Type", "application/json")
-            .set("trakt-api-version", "2")
-            .set("trakt-api-key", client_id.trim())
-            .set("Authorization", &format!("Bearer {}", access_token.trim()))
-            .call()
-        else {
-            continue;
-        };
-        let Ok(Value::Array(arr)) = resp.into_json::<Value>() else {
-            continue;
-        };
-        for elem in arr {
-            let media_obj = elem
-                .get("show")
-                .or_else(|| elem.get("movie"))
-                .unwrap_or(&elem);
-            if let Some(item) = parse_trakt_media(media_obj, mt) {
-                map.insert(
-                    item.id.clone(),
-                    TrackedEntry {
-                        item,
-                        action: act,
-                        updated_at_ms: now_ms,
-                        user_rating: None,
-                        synced_trakt: true,
-                        synced_simkl: false,
-                    },
-                );
-            }
+    ];
+
+    let batches: Vec<Vec<TrackedEntry>> = std::thread::scope(|s| {
+        let auth_ref = auth_header.as_str();
+        let handles: Vec<_> = endpoints
+            .into_iter()
+            .map(|(endpoint, mt, act)| {
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    let Ok(resp) = agent
+                        .get(&format!("{TRAKT_BASE}{endpoint}"))
+                        .set("Content-Type", "application/json")
+                        .set("trakt-api-version", "2")
+                        .set("trakt-api-key", cid)
+                        .set("Authorization", auth_ref)
+                        .call()
+                    else {
+                        return out;
+                    };
+                    let Ok(Value::Array(arr)) = read_json_bounded(resp, MAX_SYNC_JSON_BYTES) else {
+                        return out;
+                    };
+                    for elem in arr.into_iter().take(MAX_SYNC_ITEMS) {
+                        let media_obj = elem
+                            .get("show")
+                            .or_else(|| elem.get("movie"))
+                            .unwrap_or(&elem);
+                        if let Some(item) = parse_trakt_media(media_obj, mt) {
+                            out.push(TrackedEntry {
+                                item,
+                                action: act,
+                                updated_at_ms: now_ms,
+                                user_rating: None,
+                                synced_trakt: true,
+                                synced_simkl: false,
+                            });
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    // Preserve precedence: Watched overrides Watchlist if an item appears in both
+    let mut map: HashMap<String, TrackedEntry> = HashMap::new();
+    for batch in batches {
+        for entry in batch {
+            map.insert(entry.item.id.clone(), entry);
         }
     }
     map.into_values().collect()
@@ -242,7 +294,7 @@ pub fn trakt_execute_sync_op(client_id: &str, access_token: &str, op: &PendingSy
     let mut root = serde_json::Map::new();
     root.insert(bucket.into(), Value::Array(vec![Value::Object(node)]));
 
-    let agent = http_agent();
+    let agent = shared_http_agent();
     agent
         .post(&format!("{TRAKT_BASE}{endpoint}"))
         .set("Content-Type", "application/json")
@@ -288,7 +340,7 @@ pub fn trakt_fetch_discovery(
         }
     };
 
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let mut req = agent
         .get(&format!("{TRAKT_BASE}{path}"))
         .set("Content-Type", "application/json")
@@ -300,10 +352,11 @@ pub fn trakt_fetch_discovery(
     let Ok(resp) = req.call() else {
         return Vec::new();
     };
-    let Ok(Value::Array(arr)) = resp.into_json::<Value>() else {
+    let Ok(Value::Array(arr)) = read_json_bounded(resp, MAX_DISCOVERY_JSON_BYTES) else {
         return Vec::new();
     };
     arr.iter()
+        .take(MAX_DISCOVERY_ITEMS)
         .filter_map(|elem| {
             let inner = elem
                 .get("show")
@@ -324,7 +377,8 @@ fn parse_trakt_media(obj: &Value, media_type: MediaType) -> Option<MediaItem> {
     let imdb = ids_obj
         .and_then(|o| o.get("imdb"))
         .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .filter(|s| is_valid_imdb_id(s))
+        .map(|s| s.trim().to_string());
     let trakt = ids_obj.and_then(|o| o.get("trakt")).and_then(|v| v.as_i64());
     let tmdb = ids_obj.and_then(|o| o.get("tmdb")).and_then(|v| v.as_i64());
     let tvdb = ids_obj.and_then(|o| o.get("tvdb")).and_then(|v| v.as_i64());
@@ -339,11 +393,10 @@ fn parse_trakt_media(obj: &Value, media_type: MediaType) -> Option<MediaItem> {
         .filter(|&r| r > 0.0)
         .map(|r| format!("{r:.1}"))
         .unwrap_or_default();
-    let overview = obj
-        .get("overview")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let overview = truncate_chars(
+        obj.get("overview").and_then(|v| v.as_str()).unwrap_or_default(),
+        2_000,
+    );
     let runtime = obj
         .get("runtime")
         .and_then(|v| v.as_i64())
@@ -369,6 +422,7 @@ fn parse_trakt_media(obj: &Value, media_type: MediaType) -> Option<MediaItem> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|g| g.as_str())
+                .take(8)
                 .map(|s| {
                     let mut ch = s.chars();
                     match ch.next() {
@@ -437,7 +491,7 @@ pub fn simkl_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
     if cid.is_empty() {
         return Err("Enter your Simkl Client ID first (scan the Phone Companion QR!).".into());
     }
-    let agent = http_agent();
+    let agent = shared_http_agent();
 
     // 1. Try Auth V2 RFC 8628
     let form_body = format!(
@@ -450,7 +504,7 @@ pub fn simkl_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
         .set("Content-Type", "application/x-www-form-urlencoded")
         .send_string(&form_body)
     {
-        if let Ok(obj) = resp.into_json::<Value>() {
+        if let Ok(obj) = read_json_bounded(resp, MAX_AUTH_JSON_BYTES) {
             if let Some(user_code) = obj.get("user_code").and_then(|v| v.as_str()) {
                 let device_code = obj
                     .get("device_code")
@@ -461,6 +515,7 @@ pub fn simkl_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
                     .get("verification_uri")
                     .or_else(|| obj.get("verification_url"))
                     .and_then(|v| v.as_str())
+                    .filter(|u| u.starts_with("https://simkl.com/"))
                     .unwrap_or("https://simkl.com/pin")
                     .to_string();
                 let expires_in_sec = obj
@@ -490,8 +545,7 @@ pub fn simkl_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
         .set("simkl-api-key", cid)
         .call()
         .map_err(|e| format!("Simkl PIN error: {e}"))?;
-    let obj: Value = resp
-        .into_json()
+    let obj: Value = read_json_bounded(resp, MAX_AUTH_JSON_BYTES)
         .map_err(|e| format!("Invalid Simkl JSON: {e}"))?;
     let user_code = obj
         .get("user_code")
@@ -501,6 +555,7 @@ pub fn simkl_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
     let verification_url = obj
         .get("verification_url")
         .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://simkl.com/"))
         .unwrap_or("https://simkl.com/pin")
         .to_string();
     let expires_in_sec = obj
@@ -522,7 +577,7 @@ pub fn simkl_request_device_code(client_id: &str) -> Result<DeviceAuthSession, S
 
 pub fn simkl_poll_device_token(client_id: &str, session: &DeviceAuthSession) -> PollTokenResult {
     let cid = client_id.trim();
-    let agent = http_agent();
+    let agent = shared_http_agent();
     if !session.is_legacy_pin {
         let form = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id={}&device_code={}",
@@ -536,7 +591,7 @@ pub fn simkl_poll_device_token(client_id: &str, session: &DeviceAuthSession) -> 
             .send_string(&form)
         {
             Ok(resp) => {
-                if let Ok(obj) = resp.into_json::<Value>() {
+                if let Ok(obj) = read_json_bounded(resp, MAX_AUTH_JSON_BYTES) {
                     let token = obj
                         .get("access_token")
                         .and_then(|v| v.as_str())
@@ -557,8 +612,7 @@ pub fn simkl_poll_device_token(client_id: &str, session: &DeviceAuthSession) -> 
                 PollTokenResult::Pending
             }
             Err(ureq::Error::Status(_, resp)) => {
-                let err_code = resp
-                    .into_json::<Value>()
+                let err_code = read_json_bounded(resp, MAX_AUTH_JSON_BYTES)
                     .ok()
                     .and_then(|o| o.get("error").and_then(|v| v.as_str()).map(str::to_string));
                 match err_code.as_deref() {
@@ -583,7 +637,7 @@ pub fn simkl_poll_device_token(client_id: &str, session: &DeviceAuthSession) -> 
         let Ok(resp) = agent.get(&url).set("simkl-api-key", cid).call() else {
             return PollTokenResult::Pending;
         };
-        let Ok(obj) = resp.into_json::<Value>() else {
+        let Ok(obj) = read_json_bounded(resp, MAX_AUTH_JSON_BYTES) else {
             return PollTokenResult::Pending;
         };
         if obj.get("result").and_then(|v| v.as_str()) == Some("OK") {
@@ -602,7 +656,7 @@ pub fn simkl_poll_device_token(client_id: &str, session: &DeviceAuthSession) -> 
 
 pub fn simkl_fetch_username(client_id: &str, access_token: &str) -> Option<String> {
     let cid = client_id.trim();
-    let agent = http_agent();
+    let agent = shared_http_agent();
     let resp = agent
         .post(&format!(
             "{SIMKL_BASE}/users/settings?client_id={}",
@@ -613,7 +667,7 @@ pub fn simkl_fetch_username(client_id: &str, access_token: &str) -> Option<Strin
         .set("Authorization", &format!("Bearer {}", access_token.trim()))
         .send_string("{}")
         .ok()?;
-    let root: Value = resp.into_json().ok()?;
+    let root: Value = read_json_bounded(resp, MAX_AUTH_JSON_BYTES).ok()?;
     root.get("user")
         .and_then(|u| u.get("name"))
         .and_then(|v| v.as_str())
@@ -624,65 +678,86 @@ pub fn simkl_fetch_username(client_id: &str, access_token: &str) -> Option<Strin
 
 pub fn simkl_fetch_remote_library(client_id: &str, access_token: &str) -> Vec<TrackedEntry> {
     let cid = client_id.trim();
-    let agent = http_agent();
-    let mut map: HashMap<String, TrackedEntry> = HashMap::new();
+    let enc_cid = url_encode(cid);
+    let auth_header = format!("Bearer {}", access_token.trim());
+    let agent = shared_http_agent();
     let now_ms = Utc::now().timestamp_millis();
 
-    for (bucket, mt) in [
+    let buckets = [
         ("shows", MediaType::Show),
         ("anime", MediaType::Anime),
         ("movies", MediaType::Movie),
-    ] {
-        let url = format!(
-            "{SIMKL_BASE}/sync/all-items/{bucket}/?client_id={}&app-name=SwayRust&app-version=1.0.0",
-            url_encode(cid)
-        );
-        let Ok(resp) = agent
-            .post(&url)
-            .set("simkl-api-key", cid)
-            .set("Content-Type", "application/json")
-            .set("Authorization", &format!("Bearer {}", access_token.trim()))
-            .send_string("{}")
-        else {
-            continue;
-        };
-        let Ok(root) = resp.into_json::<Value>() else {
-            continue;
-        };
-        let Some(arr) = root.get(bucket).and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for elem in arr {
-            let Some(status) = elem.get("status").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let act = match status {
-                "completed" | "watching" => SwipeAction::Watched,
-                "plantowatch" | "hold" => SwipeAction::ToWatch,
-                "dropped" | "notinteresting" => SwipeAction::Skipped,
-                _ => continue,
-            };
-            let media_obj = elem
-                .get("show")
-                .or_else(|| elem.get("movie"))
-                .unwrap_or(elem);
-            if let Some(item) = parse_simkl_media(media_obj, mt) {
-                let user_rating = elem
-                    .get("user_rating")
-                    .and_then(|v| v.as_i64())
-                    .map(|n| n as i32);
-                map.insert(
-                    item.id.clone(),
-                    TrackedEntry {
-                        item,
-                        action: act,
-                        updated_at_ms: now_ms,
-                        user_rating,
-                        synced_trakt: false,
-                        synced_simkl: true,
-                    },
-                );
-            }
+    ];
+
+    let batches: Vec<Vec<TrackedEntry>> = std::thread::scope(|s| {
+        let enc_ref = enc_cid.as_str();
+        let auth_ref = auth_header.as_str();
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|(bucket, mt)| {
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    let url = format!(
+                        "{SIMKL_BASE}/sync/all-items/{bucket}/?client_id={enc_ref}&app-name=SwayRust&app-version={APP_VERSION}"
+                    );
+                    let Ok(resp) = agent
+                        .post(&url)
+                        .set("simkl-api-key", cid)
+                        .set("Content-Type", "application/json")
+                        .set("Authorization", auth_ref)
+                        .send_string("{}")
+                    else {
+                        return out;
+                    };
+                    let Ok(root) = read_json_bounded(resp, MAX_SYNC_JSON_BYTES) else {
+                        return out;
+                    };
+                    let Some(arr) = root.get(bucket).and_then(|v| v.as_array()) else {
+                        return out;
+                    };
+                    for elem in arr.iter().take(MAX_SYNC_ITEMS) {
+                        let Some(status) = elem.get("status").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let act = match status {
+                            "completed" | "watching" => SwipeAction::Watched,
+                            "plantowatch" | "hold" => SwipeAction::ToWatch,
+                            "dropped" | "notinteresting" => SwipeAction::Skipped,
+                            _ => continue,
+                        };
+                        let media_obj = elem
+                            .get("show")
+                            .or_else(|| elem.get("movie"))
+                            .unwrap_or(elem);
+                        if let Some(item) = parse_simkl_media(media_obj, mt) {
+                            let user_rating = elem
+                                .get("user_rating")
+                                .and_then(|v| v.as_i64())
+                                .map(|n| n as i32);
+                            out.push(TrackedEntry {
+                                item,
+                                action: act,
+                                updated_at_ms: now_ms,
+                                user_rating,
+                                synced_trakt: false,
+                                synced_simkl: true,
+                            });
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    let mut map: HashMap<String, TrackedEntry> = HashMap::new();
+    for batch in batches {
+        for entry in batch {
+            map.insert(entry.item.id.clone(), entry);
         }
     }
     map.into_values().collect()
@@ -743,10 +818,10 @@ pub fn simkl_execute_sync_op(client_id: &str, access_token: &str, op: &PendingSy
     root.insert(bucket.into(), Value::Array(vec![entry]));
 
     let url = format!(
-        "{SIMKL_BASE}{endpoint}?client_id={}&app-name=SwayRust&app-version=1.0.0",
+        "{SIMKL_BASE}{endpoint}?client_id={}&app-name=SwayRust&app-version={APP_VERSION}",
         url_encode(cid)
     );
-    let agent = http_agent();
+    let agent = shared_http_agent();
     agent
         .post(&url)
         .set("simkl-api-key", cid)
@@ -769,7 +844,8 @@ fn parse_simkl_media(obj: &Value, media_type: MediaType) -> Option<MediaItem> {
     let imdb = ids_obj
         .and_then(|o| o.get("imdb"))
         .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .filter(|s| is_valid_imdb_id(s))
+        .map(|s| s.trim().to_string());
     let tmdb = ids_obj
         .and_then(|o| o.get("tmdb"))
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
@@ -784,8 +860,18 @@ fn parse_simkl_media(obj: &Value, media_type: MediaType) -> Option<MediaItem> {
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let poster_slug = obj.get("poster").and_then(|v| v.as_str()).unwrap_or("");
-    let fanart_slug = obj.get("fanart").and_then(|v| v.as_str()).unwrap_or("");
+    let poster_slug = obj
+        .get("poster")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_valid_slug_segment(s))
+        .unwrap_or("");
+    let fanart_slug = obj
+        .get("fanart")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_valid_slug_segment(s))
+        .unwrap_or("");
     let poster_url = if !poster_slug.is_empty() {
         format!("https://simkl.in/posters/{poster_slug}_m.jpg")
     } else {
@@ -806,17 +892,17 @@ fn parse_simkl_media(obj: &Value, media_type: MediaType) -> Option<MediaItem> {
         .and_then(|v| v.as_f64())
         .map(|r| format!("{r:.1}"))
         .unwrap_or_default();
-    let overview = obj
-        .get("overview")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let overview = truncate_chars(
+        obj.get("overview").and_then(|v| v.as_str()).unwrap_or_default(),
+        2_000,
+    );
     let genres = obj
         .get("genres")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|g| g.as_str().map(str::to_string))
+                .take(8)
                 .collect()
         })
         .unwrap_or_default();

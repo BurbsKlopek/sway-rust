@@ -20,6 +20,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PillIcon {
+    None,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+    Play,
+    Check,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
     Deck,
     Collection,
@@ -48,7 +59,7 @@ impl NavTab {
 enum ModalState {
     None,
     Filters,
-    Details(MediaItem),
+    Details(Box<MediaItem>),
     DeviceAuth(DeviceAuthSession),
     BuyMeACoffee,
     Updater,
@@ -72,28 +83,38 @@ enum UpdateUiState {
     Error(String),
 }
 
+const MAX_SYNC_OP_ATTEMPTS: u32 = 5;
+const MAX_TRACKED_ENTRIES: usize = 10_000;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(280);
+
 enum BgEvent {
     DeckLoaded {
+        req_id: u64,
         reset: bool,
         page: usize,
         items: Vec<MediaItem>,
     },
-    ItemEnriched(MediaItem),
+    ItemEnriched(Box<MediaItem>),
     TrailerResolved {
-        item: MediaItem,
+        item: Box<MediaItem>,
         yt_id: Option<String>,
     },
     CompanionCreds(CompanionSubmission),
     DeviceCodeReady(Result<DeviceAuthSession, String>),
     AuthPollOutcome {
         provider: SyncProvider,
+        session_id: u64,
+        device_code: String,
         outcome: PollTokenResult,
         username: Option<String>,
     },
     RemoteSyncDone {
         trakt_entries: Option<Vec<TrackedEntry>>,
         simkl_entries: Option<Vec<TrackedEntry>>,
+        trakt_gen: u64,
+        simkl_gen: u64,
         flushed_op_ids: Vec<String>,
+        failed_op_ids: Vec<String>,
         silent: bool,
     },
     UpdateChecked {
@@ -127,6 +148,7 @@ struct ToastBanner {
 
 pub struct SwayApp {
     state: PersistedState,
+    persister: store::StatePersister,
     images: ImageCache,
     logo_tex: Option<TextureHandle>,
     qr_cache: Option<(String, TextureHandle)>,
@@ -137,17 +159,20 @@ pub struct SwayApp {
 
     active_tab: NavTab,
     top_rail_focused: bool,
-    top_rail_idx: usize, // 0..4 tabs, 4=Undo, 5=Filters
+    top_rail_idx: usize, // 0..4 tabs, 4=Undo, 5=Filters, 6=Update
 
     // Deck state
     media_type: MediaType,
     category: FeedCategory,
     genre_idx: usize,
     search_query: String,
+    pending_search_at: Option<Instant>,
     deck: Vec<MediaItem>,
     deck_page: usize,
+    deck_req_id: u64,
     loading_deck: bool,
     enriched_ids: HashSet<String>,
+    last_prefetch_sig: (String, bool),
     undo_stack: Vec<SwipeHistoryStep>,
     deck_btn_idx: usize,
     fly_anim: Option<FlyOutAnim>,
@@ -157,17 +182,26 @@ pub struct SwayApp {
     filter_row: usize, // 0=MediaType, 1=Category, 2=Genre, 3=Search, 4=Apply/Close
 
     // Detail modal focus
-    detail_btn_idx: usize, // 0=Watch 4K Trailer, 1=Watchlist, 2=Watched, 3=Pass, 4=Rate -/+, 5=Close
+    detail_btn_idx: usize, // 0=Watch Trailer, 1=Watchlist, 2=Watched, 3=Pass, 4=Close, 5=Rate -/+
     resolving_trailer: bool,
 
-    // Collection state
+    // Collection state + cached sorted indices
     collection_subtab: usize, // 0=Watchlist, 1=Watched
     collection_focus: usize,
     collection_act_idx: usize, // 0=Details/Trailer, 1=Move, 2=Remove
+    collection_dirty: bool,
+    collection_scroll_pending: bool,
+    cached_watchlist_ids: Vec<String>,
+    cached_watched_ids: Vec<String>,
 
     // Sync Hub state
     sync_focus: usize, // 0=Trakt Connect/Disconnect, 1=Trakt Sync, 2=Simkl Connect/Disconnect, 3=Simkl Sync
     sync_in_progress: bool,
+    op_seq: u64,
+    trakt_auth_gen: u64,
+    simkl_auth_gen: u64,
+    auth_session_id: u64,
+    auth_started_at: Instant,
     last_auth_poll: Instant,
     auth_poll_inflight: bool,
 
@@ -180,8 +214,11 @@ pub struct SwayApp {
 
     modal: ModalState,
     toast: Option<ToastBanner>,
+    key_consumed: bool,
+    last_input_time: f64,
     start_time: Instant,
     last_back_at: Instant,
+    last_menu_at: Instant,
 }
 
 impl SwayApp {
@@ -223,6 +260,7 @@ impl SwayApp {
         let now = Instant::now();
         let mut app = Self {
             state,
+            persister: store::StatePersister::new(),
             images: ImageCache::new(),
             logo_tex,
             qr_cache: None,
@@ -236,10 +274,13 @@ impl SwayApp {
             category: FeedCategory::Trending,
             genre_idx: 0,
             search_query: String::new(),
+            pending_search_at: None,
             deck: catalog::fallback_seed_deck(MediaType::Show),
             deck_page: 0,
+            deck_req_id: 0,
             loading_deck: false,
             enriched_ids: HashSet::new(),
+            last_prefetch_sig: (String::new(), true),
             undo_stack: Vec::new(),
             deck_btn_idx: 1,
             fly_anim: None,
@@ -250,8 +291,17 @@ impl SwayApp {
             collection_subtab: 0,
             collection_focus: 0,
             collection_act_idx: 0,
+            collection_dirty: true,
+            collection_scroll_pending: false,
+            cached_watchlist_ids: Vec::new(),
+            cached_watched_ids: Vec::new(),
             sync_focus: 0,
             sync_in_progress: false,
+            op_seq: 0,
+            trakt_auth_gen: 0,
+            simkl_auth_gen: 0,
+            auth_session_id: 0,
+            auth_started_at: now,
             last_auth_poll: now,
             auth_poll_inflight: false,
             settings_focus: 0,
@@ -259,10 +309,14 @@ impl SwayApp {
             updater_btn_idx: 0,
             modal: ModalState::None,
             toast: None,
+            key_consumed: false,
+            last_input_time: -1.0,
             start_time: now,
             last_back_at: now - Duration::from_secs(2),
+            last_menu_at: now - Duration::from_secs(2),
         };
 
+        app.ensure_collection_cache();
         app.filter_deck_in_place();
         app.spawn_fetch_deck(cc.egui_ctx.clone(), true, 0);
         app.spawn_check_update(cc.egui_ctx.clone(), true);
@@ -309,12 +363,15 @@ impl SwayApp {
 
         if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
             prop.insert(0, "jakarta".into());
+            // Outfit includes U+2713 ('✓') missing from Plus Jakarta Sans & Ubuntu-Light
+            prop.insert(1, "outfit".into());
         }
         for key in ["outfit", "fraunces", "syne", "space_grotesk"] {
-            fonts.families.insert(
-                FontFamily::Name(key.into()),
-                vec![key.into(), "jakarta".into()],
-            );
+            let mut chain = vec![key.into(), "jakarta".into()];
+            if key != "outfit" {
+                chain.push("outfit".into());
+            }
+            fonts.families.insert(FontFamily::Name(key.into()), chain);
         }
         ctx.set_fonts(fonts);
     }
@@ -335,7 +392,37 @@ impl SwayApp {
     }
 
     fn persist(&self) {
-        store::save_state(&self.state);
+        self.persister.save_async(&self.state);
+    }
+
+    fn mark_tracked_dirty(&mut self) {
+        self.collection_dirty = true;
+    }
+
+    fn ensure_collection_cache(&mut self) {
+        if !self.collection_dirty {
+            return;
+        }
+        self.collection_dirty = false;
+        let mut wl: Vec<(i64, String)> = Vec::new();
+        let mut wt: Vec<(i64, String)> = Vec::new();
+        for (id, entry) in &self.state.tracked {
+            match entry.action {
+                SwipeAction::ToWatch => wl.push((entry.updated_at_ms, id.clone())),
+                SwipeAction::Watched => wt.push((entry.updated_at_ms, id.clone())),
+                SwipeAction::Skipped => {}
+            }
+        }
+        wl.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        wt.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        self.cached_watchlist_ids = wl.into_iter().map(|(_, id)| id).collect();
+        self.cached_watched_ids = wt.into_iter().map(|(_, id)| id).collect();
+    }
+
+    fn sync_companion_creds(&self) {
+        if let Ok(mut guard) = self.companion.shared_creds.lock() {
+            *guard = self.state.credentials.clone();
+        }
     }
 
     fn available_update_version(&self) -> Option<&str> {
@@ -378,6 +465,8 @@ impl SwayApp {
                 &info.apk_url,
                 &cache_dir,
                 info.apk_size,
+                info.apk_sha256.as_deref(),
+                info.sha256_url.as_deref(),
                 move |dl, tot| {
                     let _ = tx_prog.send(BgEvent::UpdateDownloadProgress {
                         downloaded: dl,
@@ -414,9 +503,11 @@ impl SwayApp {
     }
 
     fn spawn_fetch_deck(&mut self, ctx: egui::Context, reset: bool, page: usize) {
-        if self.loading_deck {
+        if !reset && self.loading_deck {
             return;
         }
+        self.deck_req_id = self.deck_req_id.wrapping_add(1);
+        let req_id = self.deck_req_id;
         self.loading_deck = true;
         let tx = self.tx.clone();
         let mt = self.media_type;
@@ -446,7 +537,12 @@ impl SwayApp {
             if items.is_empty() && page == 0 && query.trim().is_empty() {
                 items = catalog::fallback_seed_deck(mt);
             }
-            let _ = tx.send(BgEvent::DeckLoaded { reset, page, items });
+            let _ = tx.send(BgEvent::DeckLoaded {
+                req_id,
+                reset,
+                page,
+                items,
+            });
             ctx.request_repaint();
         });
     }
@@ -464,14 +560,21 @@ impl SwayApp {
         let ctx_c = ctx.clone();
         std::thread::spawn(move || {
             if let Some(enriched) = catalog::enrich_item_details(&item_c) {
-                let _ = tx.send(BgEvent::ItemEnriched(enriched));
+                let _ = tx.send(BgEvent::ItemEnriched(Box::new(enriched)));
                 ctx_c.request_repaint();
             }
         });
     }
 
     fn prefetch_upcoming_cards(&mut self, ctx: &egui::Context) {
-        let blur_kind = if self.state.settings.backdrop_blur_enabled {
+        let blur_enabled = self.state.settings.backdrop_blur_enabled;
+        let head_id = self.deck.first().map(|i| i.id.as_str()).unwrap_or("");
+        if self.last_prefetch_sig.0 == head_id && self.last_prefetch_sig.1 == blur_enabled {
+            return;
+        }
+        self.last_prefetch_sig = (head_id.to_string(), blur_enabled);
+
+        let blur_kind = if blur_enabled {
             ImgKind::BackdropBlurred
         } else {
             ImgKind::BackdropCrisp
@@ -513,6 +616,7 @@ impl SwayApp {
             synced_simkl: false,
         };
         self.state.tracked.insert(item.id.clone(), entry);
+        self.mark_tracked_dirty();
 
         // Enqueue cloud sync ops for Watchlist / Watched
         let op_type_opt = match action {
@@ -551,6 +655,12 @@ impl SwayApp {
                 self.state.tracked.remove(&step.item.id);
             }
         }
+        // Drop any un-flushed Add ops for the undone title so accidental swipes don't sync
+        self.state.pending_ops.retain(|op| {
+            !(op.item.id == step.item.id
+                && matches!(op.op_type, SyncOpType::AddWatched | SyncOpType::AddWatchlist))
+        });
+        self.mark_tracked_dirty();
         self.deck.retain(|c| c.id != step.item.id);
         self.deck.insert(0, step.item.clone());
         self.rewind_anim = Some(RewindAnim {
@@ -575,24 +685,33 @@ impl SwayApp {
             && matches!(mode, SyncTargetMode::BothConnected | SyncTargetMode::SimklOnly);
 
         let ts = Utc::now().timestamp_millis();
+        let trakt_account = (!self.state.credentials.trakt_username.trim().is_empty())
+            .then(|| self.state.credentials.trakt_username.trim().to_string());
+        let simkl_account = (!self.state.credentials.simkl_username.trim().is_empty())
+            .then(|| self.state.credentials.simkl_username.trim().to_string());
+
         if trakt_ok {
+            self.op_seq = self.op_seq.wrapping_add(1);
             self.state.pending_ops.push(PendingSyncOp {
-                op_id: format!("trakt-{}-{ts}", item.id),
+                op_id: format!("trakt-{}-{ts}-{}", item.id, self.op_seq),
                 provider: SyncProvider::Trakt,
                 op_type,
                 item: item.clone(),
                 rating,
                 attempts: 0,
+                account_id: trakt_account,
             });
         }
         if simkl_ok {
+            self.op_seq = self.op_seq.wrapping_add(1);
             self.state.pending_ops.push(PendingSyncOp {
-                op_id: format!("simkl-{}-{ts}", item.id),
+                op_id: format!("simkl-{}-{ts}-{}", item.id, self.op_seq),
                 provider: SyncProvider::Simkl,
                 op_type,
                 item: item.clone(),
                 rating,
                 attempts: 0,
+                account_id: simkl_account,
             });
         }
         if trakt_ok || simkl_ok {
@@ -607,61 +726,100 @@ impl SwayApp {
         self.sync_in_progress = true;
         let creds = self.state.credentials.clone();
         let ops = self.state.pending_ops.clone();
+        let trakt_gen = self.trakt_auth_gen;
+        let simkl_gen = self.simkl_auth_gen;
         let tx = self.tx.clone();
 
         std::thread::spawn(move || {
             let mut flushed = Vec::new();
+            let mut failed = Vec::new();
             for op in &ops {
-                let ok = match op.provider {
+                let account_matches = |expected: Option<&str>, current: &str| -> bool {
+                    match expected.map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(exp) => exp == current.trim(),
+                        None => false,
+                    }
+                };
+                match op.provider {
                     SyncProvider::Trakt => {
-                        if !creds.trakt_access_token.is_empty() {
-                            sync::trakt_execute_sync_op(
-                                &creds.trakt_client_id,
-                                &creds.trakt_access_token,
-                                op,
-                            )
+                        if creds.trakt_access_token.is_empty() {
+                            failed.push(op.op_id.clone());
+                            continue;
+                        }
+                        if op.account_id.is_some()
+                            && !account_matches(op.account_id.as_deref(), &creds.trakt_username)
+                        {
+                            flushed.push(op.op_id.clone());
+                            continue;
+                        }
+                        if sync::trakt_execute_sync_op(
+                            &creds.trakt_client_id,
+                            &creds.trakt_access_token,
+                            op,
+                        ) {
+                            flushed.push(op.op_id.clone());
                         } else {
-                            false
+                            failed.push(op.op_id.clone());
                         }
                     }
                     SyncProvider::Simkl => {
-                        if !creds.simkl_access_token.is_empty() {
-                            sync::simkl_execute_sync_op(
-                                &creds.simkl_client_id,
-                                &creds.simkl_access_token,
-                                op,
-                            )
+                        if creds.simkl_access_token.is_empty() {
+                            failed.push(op.op_id.clone());
+                            continue;
+                        }
+                        if op.account_id.is_some()
+                            && !account_matches(op.account_id.as_deref(), &creds.simkl_username)
+                        {
+                            flushed.push(op.op_id.clone());
+                            continue;
+                        }
+                        if sync::simkl_execute_sync_op(
+                            &creds.simkl_client_id,
+                            &creds.simkl_access_token,
+                            op,
+                        ) {
+                            flushed.push(op.op_id.clone());
                         } else {
-                            false
+                            failed.push(op.op_id.clone());
                         }
                     }
-                };
-                if ok {
-                    flushed.push(op.op_id.clone());
                 }
             }
 
-            let trakt_entries = if !silent && !creds.trakt_access_token.is_empty() {
-                Some(sync::trakt_fetch_remote_library(
-                    &creds.trakt_client_id,
-                    &creds.trakt_access_token,
-                ))
+            let (trakt_entries, simkl_entries) = if !silent {
+                std::thread::scope(|s| {
+                    let t_handle = (!creds.trakt_access_token.is_empty()).then(|| {
+                        s.spawn(|| {
+                            sync::trakt_fetch_remote_library(
+                                &creds.trakt_client_id,
+                                &creds.trakt_access_token,
+                            )
+                        })
+                    });
+                    let s_handle = (!creds.simkl_access_token.is_empty()).then(|| {
+                        s.spawn(|| {
+                            sync::simkl_fetch_remote_library(
+                                &creds.simkl_client_id,
+                                &creds.simkl_access_token,
+                            )
+                        })
+                    });
+                    (
+                        t_handle.and_then(|h| h.join().ok()),
+                        s_handle.and_then(|h| h.join().ok()),
+                    )
+                })
             } else {
-                None
-            };
-            let simkl_entries = if !silent && !creds.simkl_access_token.is_empty() {
-                Some(sync::simkl_fetch_remote_library(
-                    &creds.simkl_client_id,
-                    &creds.simkl_access_token,
-                ))
-            } else {
-                None
+                (None, None)
             };
 
             let _ = tx.send(BgEvent::RemoteSyncDone {
                 trakt_entries,
                 simkl_entries,
+                trakt_gen,
+                simkl_gen,
                 flushed_op_ids: flushed,
+                failed_op_ids: failed,
                 silent,
             });
             ctx.request_repaint();
@@ -691,9 +849,9 @@ impl SwayApp {
     }
 
     fn start_trailer_playback(&mut self, ctx: &egui::Context, item: &MediaItem) {
-        if let Some(ref yt) = item
+        if let Some(yt) = item
             .trailer_youtube_id
-            .as_ref()
+            .as_deref()
             .filter(|s| catalog::is_valid_youtube_id(s))
         {
             let q = self.state.settings.default_video_quality;
@@ -715,7 +873,7 @@ impl SwayApp {
         std::thread::spawn(move || {
             let yt_id = catalog::resolve_trailer_youtube_id(&item_c);
             let _ = tx.send(BgEvent::TrailerResolved {
-                item: item_c,
+                item: Box::new(item_c),
                 yt_id,
             });
             ctx_c.request_repaint();
@@ -725,7 +883,15 @@ impl SwayApp {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                BgEvent::DeckLoaded { reset, page, items } => {
+                BgEvent::DeckLoaded {
+                    req_id,
+                    reset,
+                    page,
+                    items,
+                } => {
+                    if req_id != self.deck_req_id {
+                        continue;
+                    }
                     self.loading_deck = false;
                     self.deck_page = page;
                     if reset {
@@ -744,7 +910,7 @@ impl SwayApp {
                 BgEvent::ItemEnriched(enriched) => {
                     for c in &mut self.deck {
                         if c.id == enriched.id {
-                            *c = enriched.clone();
+                            *c = (*enriched).clone();
                         }
                     }
                     if let ModalState::Details(ref mut cur) = self.modal {
@@ -769,19 +935,52 @@ impl SwayApp {
                     }
                     let q = self.state.settings.default_video_quality;
                     if !bridge::launch_trailer(&item, q, yt_id.as_deref()) {
-                        self.show_toast("No YouTube / 4K video player installed", None);
+                        self.show_toast("No YouTube / video player installed", None);
                     }
                 }
                 BgEvent::CompanionCreds(sub) => {
+                    let trakt_changed = self.state.credentials.trakt_client_id != sub.trakt_id
+                        || self.state.credentials.trakt_client_secret != sub.trakt_secret;
+                    let simkl_changed = self.state.credentials.simkl_client_id != sub.simkl_id;
+
                     self.state.credentials.trakt_client_id = sub.trakt_id;
                     self.state.credentials.trakt_client_secret = sub.trakt_secret;
                     self.state.credentials.simkl_client_id = sub.simkl_id;
                     self.state.credentials.tmdb_api_key = sub.tmdb_key;
+
+                    if trakt_changed {
+                        self.state.credentials.trakt_access_token.clear();
+                        self.state.credentials.trakt_refresh_token.clear();
+                        self.state.credentials.trakt_username.clear();
+                        self.state.credentials.trakt_last_sync_ms = 0;
+                        self.trakt_auth_gen = self.trakt_auth_gen.wrapping_add(1);
+                        self.state
+                            .pending_ops
+                            .retain(|op| op.provider != SyncProvider::Trakt);
+                        for entry in self.state.tracked.values_mut() {
+                            entry.synced_trakt = false;
+                        }
+                    }
+                    if simkl_changed {
+                        self.state.credentials.simkl_access_token.clear();
+                        self.state.credentials.simkl_refresh_token.clear();
+                        self.state.credentials.simkl_username.clear();
+                        self.state.credentials.simkl_last_sync_ms = 0;
+                        self.simkl_auth_gen = self.simkl_auth_gen.wrapping_add(1);
+                        self.state
+                            .pending_ops
+                            .retain(|op| op.provider != SyncProvider::Simkl);
+                        for entry in self.state.tracked.values_mut() {
+                            entry.synced_simkl = false;
+                        }
+                    }
                     self.persist();
                     self.show_toast("API keys saved from Phone Companion!", None);
                 }
                 BgEvent::DeviceCodeReady(res) => match res {
                     Ok(sess) => {
+                        self.auth_session_id = self.auth_session_id.wrapping_add(1);
+                        self.auth_started_at = Instant::now();
                         self.last_auth_poll = Instant::now();
                         self.auth_poll_inflight = false;
                         self.modal = ModalState::DeviceAuth(sess);
@@ -792,12 +991,28 @@ impl SwayApp {
                 },
                 BgEvent::AuthPollOutcome {
                     provider,
+                    session_id,
+                    device_code,
                     outcome,
                     username,
                 } => {
                     self.auth_poll_inflight = false;
+                    let session_active = session_id == self.auth_session_id
+                        && matches!(
+                            &self.modal,
+                            ModalState::DeviceAuth(s)
+                                if s.provider == provider && s.device_code == device_code
+                        );
+                    if !session_active {
+                        continue;
+                    }
                     match outcome {
-                        PollTokenResult::Pending | PollTokenResult::SlowDown => {}
+                        PollTokenResult::Pending => {}
+                        PollTokenResult::SlowDown => {
+                            if let ModalState::DeviceAuth(ref mut sess) = self.modal {
+                                sess.interval_sec = (sess.interval_sec + 5).min(60);
+                            }
+                        }
                         PollTokenResult::ExpiredOrDenied(reason) => {
                             self.modal = ModalState::None;
                             self.show_toast(reason, Some(SwipeAction::Skipped));
@@ -820,9 +1035,7 @@ impl SwayApp {
                                         username.unwrap_or_else(|| "Simkl Connected".into());
                                 }
                             }
-                            if let Ok(mut guard) = self.companion.shared_creds.lock() {
-                                *guard = self.state.credentials.clone();
-                            }
+                            self.sync_companion_creds();
                             self.modal = ModalState::None;
                             self.persist();
                             self.show_toast(
@@ -836,7 +1049,10 @@ impl SwayApp {
                 BgEvent::RemoteSyncDone {
                     trakt_entries,
                     simkl_entries,
+                    trakt_gen,
+                    simkl_gen,
                     flushed_op_ids,
+                    failed_op_ids,
                     silent,
                 } => {
                     self.sync_in_progress = false;
@@ -844,31 +1060,50 @@ impl SwayApp {
                         let set: HashSet<String> = flushed_op_ids.into_iter().collect();
                         self.state.pending_ops.retain(|op| !set.contains(&op.op_id));
                     }
+                    if !failed_op_ids.is_empty() {
+                        let failed_set: HashSet<String> = failed_op_ids.into_iter().collect();
+                        for op in &mut self.state.pending_ops {
+                            if failed_set.contains(&op.op_id) {
+                                op.attempts = op.attempts.saturating_add(1);
+                            }
+                        }
+                        self.state
+                            .pending_ops
+                            .retain(|op| op.attempts < MAX_SYNC_OP_ATTEMPTS);
+                    }
                     let mut imported = 0usize;
                     if let Some(entries) = trakt_entries {
-                        self.state.credentials.trakt_last_sync_ms = Utc::now().timestamp_millis();
-                        for e in entries {
-                            self.state
-                                .tracked
-                                .entry(e.item.id.clone())
-                                .and_modify(|cur| cur.synced_trakt = true)
-                                .or_insert_with(|| {
+                        if trakt_gen == self.trakt_auth_gen
+                            && !self.state.credentials.trakt_access_token.is_empty()
+                        {
+                            self.state.credentials.trakt_last_sync_ms =
+                                Utc::now().timestamp_millis();
+                            for e in entries {
+                                if let Some(cur) = self.state.tracked.get_mut(&e.item.id) {
+                                    cur.synced_trakt = true;
+                                } else if self.state.tracked.len() < MAX_TRACKED_ENTRIES {
+                                    self.state.tracked.insert(e.item.id.clone(), e);
                                     imported += 1;
-                                    e
-                                });
+                                }
+                            }
+                            self.mark_tracked_dirty();
                         }
                     }
                     if let Some(entries) = simkl_entries {
-                        self.state.credentials.simkl_last_sync_ms = Utc::now().timestamp_millis();
-                        for e in entries {
-                            self.state
-                                .tracked
-                                .entry(e.item.id.clone())
-                                .and_modify(|cur| cur.synced_simkl = true)
-                                .or_insert_with(|| {
+                        if simkl_gen == self.simkl_auth_gen
+                            && !self.state.credentials.simkl_access_token.is_empty()
+                        {
+                            self.state.credentials.simkl_last_sync_ms =
+                                Utc::now().timestamp_millis();
+                            for e in entries {
+                                if let Some(cur) = self.state.tracked.get_mut(&e.item.id) {
+                                    cur.synced_simkl = true;
+                                } else if self.state.tracked.len() < MAX_TRACKED_ENTRIES {
+                                    self.state.tracked.insert(e.item.id.clone(), e);
                                     imported += 1;
-                                    e
-                                });
+                                }
+                            }
+                            self.mark_tracked_dirty();
                         }
                     }
                     self.filter_deck_in_place();
@@ -937,13 +1172,24 @@ impl SwayApp {
         let ModalState::DeviceAuth(ref sess) = self.modal else {
             return;
         };
-        if self.auth_poll_inflight
-            || self.last_auth_poll.elapsed() < Duration::from_secs(sess.interval_sec.max(4))
-        {
+        if sess.expires_in_sec > 0 && self.auth_started_at.elapsed().as_secs() >= sess.expires_in_sec {
+            self.modal = ModalState::None;
+            self.auth_poll_inflight = false;
+            self.show_toast("Authorization code expired", Some(SwipeAction::Skipped));
+            return;
+        }
+        let poll_interval = Duration::from_secs(sess.interval_sec.max(4));
+        if self.auth_poll_inflight {
+            return;
+        }
+        let elapsed = self.last_auth_poll.elapsed();
+        if elapsed < poll_interval {
+            ctx.request_repaint_after((poll_interval - elapsed).min(Duration::from_secs(1)));
             return;
         }
         self.last_auth_poll = Instant::now();
         self.auth_poll_inflight = true;
+        let session_id = self.auth_session_id;
         let sess_c = sess.clone();
         let creds = self.state.credentials.clone();
         let tx = self.tx.clone();
@@ -977,6 +1223,8 @@ impl SwayApp {
             };
             let _ = tx.send(BgEvent::AuthPollOutcome {
                 provider: sess_c.provider,
+                session_id,
+                device_code: sess_c.device_code,
                 outcome,
                 username,
             });
@@ -1023,6 +1271,7 @@ impl SwayApp {
         let jni_back = bridge::take_back_pressed();
         if (esc || jni_back) && self.last_back_at.elapsed() > Duration::from_millis(260) {
             self.last_back_at = Instant::now();
+            self.key_consumed = true;
             if !matches!(self.modal, ModalState::None) {
                 self.modal = ModalState::None;
                 return;
@@ -1040,7 +1289,11 @@ impl SwayApp {
             bridge::exit_app();
         }
 
-        if bridge::take_menu_pressed() {
+        let f1_menu = ctx.input(|i| i.key_pressed(Key::F1));
+        let jni_menu = bridge::take_menu_pressed();
+        if (f1_menu || jni_menu) && self.last_menu_at.elapsed() > Duration::from_millis(260) {
+            self.last_menu_at = Instant::now();
+            self.key_consumed = true;
             self.modal = if matches!(self.modal, ModalState::Filters) {
                 ModalState::None
             } else {
@@ -1059,24 +1312,25 @@ impl SwayApp {
         let bg_painter = ctx.layer_painter(egui::LayerId::background());
         bg_painter.rect_filled(rect, CornerRadius::ZERO, theme.bg_deep());
 
-        let active_bg_url = match self.active_tab {
-            NavTab::Deck => self
-                .deck
-                .first()
-                .map(|i| i.backdrop_url.clone())
-                .unwrap_or_default(),
-            NavTab::Collection => self
-                .state
-                .tracked
-                .values()
-                .next()
-                .map(|e| e.item.backdrop_url.clone())
-                .unwrap_or_default(),
+        let active_bg_url: &str = match self.active_tab {
+            NavTab::Collection => {
+                let ids = if self.collection_subtab == 0 {
+                    &self.cached_watchlist_ids
+                } else {
+                    &self.cached_watched_ids
+                };
+                ids.get(self.collection_focus)
+                    .or_else(|| ids.first())
+                    .and_then(|id| self.state.tracked.get(id))
+                    .map(|e| e.item.backdrop_url.as_str())
+                    .or_else(|| self.deck.first().map(|i| i.backdrop_url.as_str()))
+                    .unwrap_or("")
+            }
             _ => self
                 .deck
                 .first()
-                .map(|i| i.backdrop_url.clone())
-                .unwrap_or_default(),
+                .map(|i| i.backdrop_url.as_str())
+                .unwrap_or(""),
         };
 
         let kind = if self.state.settings.backdrop_blur_enabled {
@@ -1085,7 +1339,7 @@ impl SwayApp {
             ImgKind::BackdropCrisp
         };
 
-        if let Some(tex) = self.images.get_or_request(&active_bg_url, kind, ctx) {
+        if let Some(tex) = self.images.get_or_request(active_bg_url, kind, ctx) {
             bg_painter.image(
                 tex.id(),
                 rect,
@@ -1115,27 +1369,26 @@ impl SwayApp {
     fn draw_top_rail(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let theme = self.state.settings.theme_preset;
         let primary = theme.primary();
-        let collection_count = self
-            .state
-            .tracked
-            .values()
-            .filter(|e| e.action != SwipeAction::Skipped)
-            .count();
+        let collection_count = self.cached_watchlist_ids.len() + self.cached_watched_ids.len();
 
         let upd_ver_opt = self.available_update_version().map(str::to_string);
         let max_rail_idx = if upd_ver_opt.is_some() { 6 } else { 5 };
 
-        if self.top_rail_focused && matches!(self.modal, ModalState::None) {
+        if self.top_rail_focused && !self.key_consumed && matches!(self.modal, ModalState::None) {
             let mut activate = false;
             ctx.input(|i| {
                 if i.key_pressed(Key::ArrowRight) {
                     self.top_rail_idx = (self.top_rail_idx + 1).min(max_rail_idx);
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::ArrowLeft) {
                     self.top_rail_idx = self.top_rail_idx.saturating_sub(1);
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::ArrowDown) {
                     self.top_rail_focused = false;
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                     activate = true;
+                    self.key_consumed = true;
                 }
             });
             if activate {
@@ -1259,11 +1512,14 @@ impl SwayApp {
     ) -> bool {
         let pad_x = 15.0;
         let font = FontId::proportional(13.5);
-        let galley = ui.painter().layout_no_wrap(
-            text.to_string(),
-            font.clone(),
-            Color32::from_rgb(248, 250, 252),
-        );
+        let txt_col = if focused || active {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(198, 208, 222)
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_string(), font, txt_col);
         let size = Vec2::new(galley.size().x + pad_x * 2.0, 32.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let p = ui.painter();
@@ -1288,12 +1544,11 @@ impl SwayApp {
 
         p.rect_filled(rect, CornerRadius::same(16), fill);
         p.rect_stroke(rect, CornerRadius::same(16), stroke, StrokeKind::Inside);
-        let txt_col = if focused || active {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(198, 208, 222)
-        };
-        p.text(rect.center(), Align2::CENTER_CENTER, text, font, txt_col);
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, txt_col);
         resp.clicked()
     }
 
@@ -1305,7 +1560,8 @@ impl SwayApp {
         self.maybe_enrich_top_card(ctx);
         self.prefetch_upcoming_cards(ctx);
 
-        let allow_keys = !self.top_rail_focused && matches!(self.modal, ModalState::None);
+        let allow_keys =
+            !self.top_rail_focused && !self.key_consumed && matches!(self.modal, ModalState::None);
         let scheme = self.state.settings.control_scheme;
 
         if allow_keys {
@@ -1318,37 +1574,51 @@ impl SwayApp {
                     SwipeControlScheme::ThreeWayRemote => {
                         if i.key_pressed(Key::ArrowRight) {
                             swipe_req = Some(SwipeAction::ToWatch);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowUp) {
                             swipe_req = Some(SwipeAction::Watched);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowLeft) {
                             swipe_req = Some(SwipeAction::Skipped);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowDown) {
                             do_undo = true;
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                             open_details = true;
+                            self.key_consumed = true;
                         }
                     }
                     SwipeControlScheme::SplitLeftRight => {
                         if i.key_pressed(Key::ArrowRight) {
                             swipe_req = Some(SwipeAction::Watched);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowLeft) {
                             swipe_req = Some(SwipeAction::ToWatch);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowDown) {
                             swipe_req = Some(SwipeAction::Skipped);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowUp) {
                             self.top_rail_focused = true;
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                             open_details = true;
+                            self.key_consumed = true;
                         }
                     }
                     SwipeControlScheme::ButtonDock => {
                         if i.key_pressed(Key::ArrowRight) {
                             self.deck_btn_idx = (self.deck_btn_idx + 1).min(3);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowLeft) {
                             self.deck_btn_idx = self.deck_btn_idx.saturating_sub(1);
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::ArrowUp) {
                             self.top_rail_focused = true;
+                            self.key_consumed = true;
                         } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
+                            self.key_consumed = true;
                             match self.deck_btn_idx {
                                 0 => swipe_req = Some(SwipeAction::Skipped),
                                 1 => swipe_req = Some(SwipeAction::ToWatch),
@@ -1369,7 +1639,7 @@ impl SwayApp {
             } else if open_details {
                 if let Some(top) = self.deck.first().cloned() {
                     self.detail_btn_idx = 0;
-                    self.modal = ModalState::Details(top);
+                    self.modal = ModalState::Details(Box::new(top));
                 }
             }
         }
@@ -1507,33 +1777,49 @@ impl SwayApp {
         // Action Pills Dock (shows live remote shortcuts or focusable buttons)
         let mut clicked_action: Option<u8> = None;
         left_ui.horizontal_wrapped(|ui| {
-            let (k_pass, k_watch, k_seen) = match scheme {
-                SwipeControlScheme::ThreeWayRemote => ("← ", "→ ", "↑ "),
-                SwipeControlScheme::SplitLeftRight => ("↓ ", "← ", "→ "),
-                SwipeControlScheme::ButtonDock => ("", "", ""),
+            let (i_pass, i_watch, i_seen) = match scheme {
+                SwipeControlScheme::ThreeWayRemote => (
+                    PillIcon::ArrowLeft,
+                    PillIcon::ArrowRight,
+                    PillIcon::ArrowUp,
+                ),
+                SwipeControlScheme::SplitLeftRight => (
+                    PillIcon::ArrowDown,
+                    PillIcon::ArrowLeft,
+                    PillIcon::ArrowRight,
+                ),
+                SwipeControlScheme::ButtonDock => {
+                    (PillIcon::None, PillIcon::None, PillIcon::None)
+                }
             };
             let dock_mode = scheme == SwipeControlScheme::ButtonDock && allow_keys;
-            if Self::action_dock_pill(
+            if Self::action_dock_pill_with_icon(
                 ui,
-                &format!("{k_pass}Pass"),
+                i_pass,
+                "Pass",
+                PillIcon::None,
                 theme.pass_color(),
                 dock_mode && self.deck_btn_idx == 0,
             ) {
                 clicked_action = Some(0);
             }
             ui.add_space(6.0);
-            if Self::action_dock_pill(
+            if Self::action_dock_pill_with_icon(
                 ui,
-                &format!("{k_watch}Watchlist"),
+                i_watch,
+                "Watchlist",
+                PillIcon::None,
                 theme.to_watch_color(),
                 dock_mode && self.deck_btn_idx == 1,
             ) {
                 clicked_action = Some(1);
             }
             ui.add_space(6.0);
-            if Self::action_dock_pill(
+            if Self::action_dock_pill_with_icon(
                 ui,
-                &format!("{k_seen}Watched"),
+                i_seen,
+                "Watched",
+                PillIcon::None,
                 theme.watched_color(),
                 dock_mode && self.deck_btn_idx == 2,
             ) {
@@ -1561,14 +1847,17 @@ impl SwayApp {
             .color(Color32::from_rgb(125, 138, 158)),
         );
 
-        if let Some(act_id) = clicked_action {
-            match act_id {
-                0 => self.apply_swipe(ctx, top_item.clone(), SwipeAction::Skipped),
-                1 => self.apply_swipe(ctx, top_item.clone(), SwipeAction::ToWatch),
-                2 => self.apply_swipe(ctx, top_item.clone(), SwipeAction::Watched),
-                _ => {
-                    self.detail_btn_idx = 0;
-                    self.modal = ModalState::Details(top_item.clone());
+        if matches!(self.modal, ModalState::None) {
+            if let Some(act_id) = clicked_action {
+                match act_id {
+                    0 => self.apply_swipe(ctx, top_item.clone(), SwipeAction::Skipped),
+                    1 => self.apply_swipe(ctx, top_item.clone(), SwipeAction::ToWatch),
+                    2 => self.apply_swipe(ctx, top_item.clone(), SwipeAction::Watched),
+                    _ => {
+                        self.detail_btn_idx = 0;
+                        self.modal = ModalState::Details(Box::new(top_item.clone()));
+                        self.key_consumed = true;
+                    }
                 }
             }
         }
@@ -1601,12 +1890,109 @@ impl SwayApp {
             });
     }
 
+    fn draw_vector_icon(p: &egui::Painter, center: Pos2, icon: PillIcon, color: Color32) {
+        let stroke = Stroke::new(1.75_f32, color);
+        let cx = center.x;
+        let cy = center.y;
+        match icon {
+            PillIcon::None => {}
+            PillIcon::ArrowLeft => {
+                p.line_segment([Pos2::new(cx - 4.4, cy), Pos2::new(cx + 4.4, cy)], stroke);
+                p.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx - 0.6, cy - 3.6),
+                        Pos2::new(cx - 4.4, cy),
+                        Pos2::new(cx - 0.6, cy + 3.6),
+                    ],
+                    stroke,
+                ));
+            }
+            PillIcon::ArrowRight => {
+                p.line_segment([Pos2::new(cx - 4.4, cy), Pos2::new(cx + 4.4, cy)], stroke);
+                p.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx + 0.6, cy - 3.6),
+                        Pos2::new(cx + 4.4, cy),
+                        Pos2::new(cx + 0.6, cy + 3.6),
+                    ],
+                    stroke,
+                ));
+            }
+            PillIcon::ArrowUp => {
+                p.line_segment([Pos2::new(cx, cy - 4.4), Pos2::new(cx, cy + 4.4)], stroke);
+                p.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx - 3.6, cy - 0.6),
+                        Pos2::new(cx, cy - 4.4),
+                        Pos2::new(cx + 3.6, cy - 0.6),
+                    ],
+                    stroke,
+                ));
+            }
+            PillIcon::ArrowDown => {
+                p.line_segment([Pos2::new(cx, cy - 4.4), Pos2::new(cx, cy + 4.4)], stroke);
+                p.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx - 3.6, cy + 0.6),
+                        Pos2::new(cx, cy + 4.4),
+                        Pos2::new(cx + 3.6, cy + 0.6),
+                    ],
+                    stroke,
+                ));
+            }
+            PillIcon::Play => {
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(cx - 3.0, cy - 4.2),
+                        Pos2::new(cx + 4.2, cy),
+                        Pos2::new(cx - 3.0, cy + 4.2),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+            PillIcon::Check => {
+                p.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(cx - 4.2, cy + 0.3),
+                        Pos2::new(cx - 1.2, cy + 3.4),
+                        Pos2::new(cx + 4.4, cy - 3.2),
+                    ],
+                    Stroke::new(1.9_f32, color),
+                ));
+            }
+        }
+    }
+
     fn action_dock_pill(ui: &mut Ui, label: &str, color: Color32, focused: bool) -> bool {
+        Self::action_dock_pill_with_icon(ui, PillIcon::None, label, PillIcon::None, color, focused)
+    }
+
+    fn action_dock_pill_with_icon(
+        ui: &mut Ui,
+        leading: PillIcon,
+        label: &str,
+        trailing: PillIcon,
+        color: Color32,
+        focused: bool,
+    ) -> bool {
         let font = FontId::proportional(13.5);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
-        let size = Vec2::new(galley.size().x + 24.0, 36.0);
+        let txt_col = Color32::from_rgb(248, 250, 252);
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font, txt_col);
+        let icon_slot = 10.0_f32;
+        let icon_gap = 6.5_f32;
+        let lead_w = if leading != PillIcon::None {
+            icon_slot + icon_gap
+        } else {
+            0.0
+        };
+        let trail_w = if trailing != PillIcon::None {
+            icon_slot + icon_gap
+        } else {
+            0.0
+        };
+        let content_w = lead_w + galley.size().x + trail_w;
+        let size = Vec2::new(content_w + 26.0, 36.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let p = ui.painter();
 
@@ -1625,13 +2011,24 @@ impl SwayApp {
         };
         p.rect_filled(rect, CornerRadius::same(12), fill);
         p.rect_stroke(rect, CornerRadius::same(12), stroke, StrokeKind::Inside);
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            font,
-            Color32::from_rgb(248, 250, 252),
-        );
+
+        let start_x = rect.center().x - content_w * 0.5;
+        let cy = rect.center().y;
+        if leading != PillIcon::None {
+            Self::draw_vector_icon(p, Pos2::new(start_x + icon_slot * 0.5, cy), leading, txt_col);
+        }
+        let text_x = start_x + lead_w;
+        let text_pos = Pos2::new(text_x, cy - galley.size().y * 0.5);
+        let text_w = galley.size().x;
+        p.galley(text_pos, galley, txt_col);
+        if trailing != PillIcon::None {
+            Self::draw_vector_icon(
+                p,
+                Pos2::new(text_x + text_w + icon_gap + icon_slot * 0.5, cy),
+                trailing,
+                txt_col,
+            );
+        }
         resp.clicked()
     }
 
@@ -1650,7 +2047,7 @@ impl SwayApp {
             stage_rect.center().y + 4.0,
         );
 
-        // Advance progress of any active fly-out or rewind animation
+        // Advance progress of any active fly-out or rewind animation at full VSync
         let fly_prog = self.fly_anim.as_ref().map(|a| {
             let p = (a.started_at.elapsed().as_secs_f32() / a.duration).clamp(0.0, 1.0);
             ctx.request_repaint();
@@ -1669,13 +2066,14 @@ impl SwayApp {
             self.rewind_anim = None;
         }
 
+        let anim_active = self.fly_anim.is_some() || self.rewind_anim.is_some();
         let promote = fly_prog
             .map(|p| 1.0 - (1.0 - p).powi(3))
             .unwrap_or(0.0);
 
-        // Draw back cards (#2 and #1) in stacked 3D depth
+        // Draw back cards (#2 and #1) in stacked 3D depth without cloning MediaItems
         for depth in (1..=2).rev() {
-            if let Some(back_item) = self.deck.get(depth).cloned() {
+            if let Some(back_item) = self.deck.get(depth) {
                 let d_eff = (depth as f32 - promote).max(0.0);
                 let scale = 1.0 - d_eff * 0.065;
                 let offset = Vec2::new(d_eff * 26.0, d_eff * 10.0);
@@ -1712,10 +2110,14 @@ impl SwayApp {
         }
 
         // Front Hero Card (#0) with resting liquid-glass float + rewind spring
-        if let Some(front) = self.deck.first().cloned() {
+        let mut open_front_details = false;
+        if let Some(front) = self.deck.first() {
             let t_sec = self.start_time.elapsed().as_secs_f32();
             let float_y = if deck_focused {
-                ctx.request_repaint();
+                if !anim_active {
+                    // 30fps cadence for subtle ambient levitation & rim glint cuts idle GPU load in half
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
                 (t_sec * 2.0).sin() * 3.2
             } else {
                 0.0
@@ -1732,8 +2134,7 @@ impl SwayApp {
             let card_rect = Rect::from_center_size(c, Vec2::new(card_w, card_h));
             let resp = ui.interact(card_rect, egui::Id::new("front_hero_card"), Sense::click());
             if resp.clicked() {
-                self.detail_btn_idx = 0;
-                self.modal = ModalState::Details(front.clone());
+                open_front_details = true;
             }
 
             let tex_id = self
@@ -1777,7 +2178,7 @@ impl SwayApp {
                 255,
             );
 
-            // Orbital specular glass rim glint along the top/side edge while resting
+            // Orbital specular glass rim glint along the top edge while resting
             if deck_focused {
                 let phase = (t_sec * 0.55).fract();
                 let shimmer_x = card_rect.left() + 24.0 + phase * (card_w - 48.0);
@@ -1788,6 +2189,13 @@ impl SwayApp {
                     ],
                     Stroke::new(2.4_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
                 );
+            }
+        }
+        if open_front_details && matches!(self.modal, ModalState::None) {
+            if let Some(front) = self.deck.first().cloned() {
+                self.detail_btn_idx = 0;
+                self.modal = ModalState::Details(Box::new(front));
+                self.key_consumed = true;
             }
         }
 
@@ -1891,15 +2299,29 @@ impl SwayApp {
             Vec2::new(hw * bot_scale, hh * right_scale),
             Vec2::new(-hw * bot_scale, hh * left_scale),
         ];
-        let pts: Vec<Pos2> = local_pts
-            .iter()
-            .map(|v| Pos2::new(center.x + v.x * cr - v.y * sr, center.y + v.x * sr + v.y * cr))
-            .collect();
+        let pts = [
+            Pos2::new(
+                center.x + local_pts[0].x * cr - local_pts[0].y * sr,
+                center.y + local_pts[0].x * sr + local_pts[0].y * cr,
+            ),
+            Pos2::new(
+                center.x + local_pts[1].x * cr - local_pts[1].y * sr,
+                center.y + local_pts[1].x * sr + local_pts[1].y * cr,
+            ),
+            Pos2::new(
+                center.x + local_pts[2].x * cr - local_pts[2].y * sr,
+                center.y + local_pts[2].x * sr + local_pts[2].y * cr,
+            ),
+            Pos2::new(
+                center.x + local_pts[3].x * cr - local_pts[3].y * sr,
+                center.y + local_pts[3].x * sr + local_pts[3].y * cr,
+            ),
+        ];
 
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
         if let Some(tid) = tex_id {
             let mut mesh = Mesh::with_texture(tid);
-            let uvs = [
+            const UVS: [Pos2; 4] = [
                 Pos2::new(0.0, 0.0),
                 Pos2::new(1.0, 0.0),
                 Pos2::new(1.0, 1.0),
@@ -1907,14 +2329,14 @@ impl SwayApp {
             ];
             for i in 0..4 {
                 mesh.colored_vertex(pts[i], tint);
-                mesh.vertices[i].uv = uvs[i];
+                mesh.vertices[i].uv = UVS[i];
             }
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 3);
             p.add(egui::Shape::mesh(mesh));
         } else {
             p.add(egui::Shape::convex_polygon(
-                pts.clone(),
+                pts.to_vec(),
                 Color32::from_rgba_unmultiplied(
                     fallback_fill.r(),
                     fallback_fill.g(),
@@ -1938,7 +2360,7 @@ impl SwayApp {
             border_col.b(),
             alpha,
         );
-        p.add(egui::Shape::closed_line(pts, Stroke::new(2.2_f32, b_col)));
+        p.add(egui::Shape::closed_line(pts.to_vec(), Stroke::new(2.2_f32, b_col)));
     }
 
     fn draw_empty_deck(&mut self, ui: &mut Ui, ctx: &egui::Context, avail: Rect) {
@@ -1948,7 +2370,7 @@ impl SwayApp {
             ui.add_space(avail.height() * 0.28);
             ui.label(
                 RichText::new(if self.loading_deck {
-                    "Loading 4K Discovery Deck…"
+                    "Loading Discovery Deck…"
                 } else {
                     "You've seen everything in this filter"
                 })
@@ -1963,14 +2385,22 @@ impl SwayApp {
                     .color(Color32::from_rgb(165, 178, 196)),
             );
             ui.add_space(20.0);
-            if Self::glass_pill_button(ui, "Refresh & Reset Passed", true, true, theme.primary())
-                || (!self.top_rail_focused
+            if !self.loading_deck
+                && (Self::glass_pill_button(
+                    ui,
+                    "Refresh & Reset Passed",
+                    true,
+                    true,
+                    theme.primary(),
+                ) || (!self.top_rail_focused
+                    && !self.key_consumed
                     && matches!(self.modal, ModalState::None)
-                    && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)))
+                    && ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
             {
                 self.state
                     .tracked
                     .retain(|_, v| v.action != SwipeAction::Skipped);
+                self.mark_tracked_dirty();
                 self.persist();
                 self.spawn_fetch_deck(ctx.clone(), true, 0);
             }
@@ -1982,59 +2412,64 @@ impl SwayApp {
     // ========================================================================
 
     fn draw_collection_screen(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.ensure_collection_cache();
         let theme = self.state.settings.theme_preset;
         let primary = theme.primary();
 
-        let mut entries: Vec<TrackedEntry> = self
-            .state
-            .tracked
-            .values()
-            .filter(|e| {
-                if self.collection_subtab == 0 {
-                    e.action == SwipeAction::ToWatch
-                } else {
-                    e.action == SwipeAction::Watched
-                }
-            })
-            .cloned()
-            .collect();
-        entries.sort_by_key(|e| std::cmp::Reverse(e.updated_at_ms));
+        let wl_cnt = self.cached_watchlist_ids.len();
+        let wt_cnt = self.cached_watched_ids.len();
+        let total_rows = if self.collection_subtab == 0 {
+            wl_cnt
+        } else {
+            wt_cnt
+        };
 
-        if self.collection_focus >= entries.len() && !entries.is_empty() {
-            self.collection_focus = entries.len() - 1;
+        if self.collection_focus >= total_rows && total_rows > 0 {
+            self.collection_focus = total_rows - 1;
         }
 
         let allow_keys = !self.top_rail_focused && matches!(self.modal, ModalState::None);
         let mut trigger_act: Option<(usize, usize)> = None;
-        if allow_keys {
+        if allow_keys && !self.key_consumed {
             ctx.input(|i| {
                 if i.key_pressed(Key::ArrowDown) {
-                    if !entries.is_empty() {
-                        self.collection_focus = (self.collection_focus + 1).min(entries.len() - 1);
+                    self.key_consumed = true;
+                    if total_rows > 0 {
+                        let next = (self.collection_focus + 1).min(total_rows - 1);
+                        if next != self.collection_focus {
+                            self.collection_focus = next;
+                            self.collection_scroll_pending = true;
+                        }
                     }
                 } else if i.key_pressed(Key::ArrowUp) {
+                    self.key_consumed = true;
                     if self.collection_focus == 0 {
                         self.top_rail_focused = true;
                     } else {
                         self.collection_focus -= 1;
+                        self.collection_scroll_pending = true;
                     }
                 } else if i.key_pressed(Key::ArrowRight) {
+                    self.key_consumed = true;
                     if self.collection_act_idx < 2 {
                         self.collection_act_idx += 1;
                     } else {
                         self.collection_subtab = 1;
                         self.collection_focus = 0;
+                        self.collection_scroll_pending = true;
                     }
                 } else if i.key_pressed(Key::ArrowLeft) {
+                    self.key_consumed = true;
                     if self.collection_act_idx > 0 {
                         self.collection_act_idx -= 1;
                     } else {
                         self.collection_subtab = 0;
                         self.collection_focus = 0;
+                        self.collection_scroll_pending = true;
                     }
-                } else if (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
-                    && !entries.is_empty()
+                } else if (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) && total_rows > 0
                 {
+                    self.key_consumed = true;
                     trigger_act = Some((self.collection_focus, self.collection_act_idx));
                 }
             });
@@ -2043,19 +2478,6 @@ impl SwayApp {
         ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.add_space(48.0);
-            let wl_cnt = self
-                .state
-                .tracked
-                .values()
-                .filter(|e| e.action == SwipeAction::ToWatch)
-                .count();
-            let wt_cnt = self
-                .state
-                .tracked
-                .values()
-                .filter(|e| e.action == SwipeAction::Watched)
-                .count();
-
             if Self::glass_pill_button(
                 ui,
                 &format!("Watchlist ({wl_cnt})"),
@@ -2065,6 +2487,7 @@ impl SwayApp {
             ) {
                 self.collection_subtab = 0;
                 self.collection_focus = 0;
+                self.collection_scroll_pending = true;
             }
             ui.add_space(8.0);
             if Self::glass_pill_button(
@@ -2076,11 +2499,17 @@ impl SwayApp {
             ) {
                 self.collection_subtab = 1;
                 self.collection_focus = 0;
+                self.collection_scroll_pending = true;
             }
         });
 
         ui.add_space(14.0);
-        if entries.is_empty() {
+        let active_len = if self.collection_subtab == 0 {
+            self.cached_watchlist_ids.len()
+        } else {
+            self.cached_watched_ids.len()
+        };
+        if active_len == 0 {
             ui.vertical_centered(|ui| {
                 ui.add_space(90.0);
                 ui.label(
@@ -2102,165 +2531,199 @@ impl SwayApp {
             return;
         }
 
-        ScrollArea::vertical()
-            .id_salt("collection_scroll")
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for (idx, entry) in entries.iter().enumerate() {
-                    let row_focused = allow_keys && self.collection_focus == idx;
-                    ui.horizontal(|ui| {
-                        ui.add_space(48.0);
-                        let row_w = ui.available_width() - 96.0;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 72.0), Sense::click());
-                        if row_focused {
-                            resp.scroll_to_me(Some(Align::Center));
-                        }
-                        let p = ui.painter();
-                        let fill = if row_focused {
-                            Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), 38)
-                        } else {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 12)
-                        };
-                        let stroke = if row_focused {
-                            Stroke::new(2.0_f32, primary)
-                        } else {
-                            Stroke::new(
-                                1.0_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                            )
-                        };
-                        p.rect_filled(rect, CornerRadius::same(14), fill);
-                        p.rect_stroke(rect, CornerRadius::same(14), stroke, StrokeKind::Inside);
+        const ROW_H: f32 = 72.0;
+        const ROW_GAP: f32 = 7.0;
+        const ROW_STRIDE: f32 = ROW_H + ROW_GAP;
 
-                        // Mini poster
-                        let poster_r = Rect::from_min_size(
-                            Pos2::new(rect.left() + 12.0, rect.top() + 8.0),
-                            Vec2::new(38.0, 56.0),
-                        );
-                        if let Some(tex) =
-                            self.images
-                                .get_or_request(&entry.item.poster_url, ImgKind::Poster, ctx)
-                        {
-                            p.image(
-                                tex.id(),
-                                poster_r,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            p.rect_filled(poster_r, CornerRadius::same(6), theme.card_tint());
-                        }
+        let focus_idx = self.collection_focus.min(active_len - 1);
+        let mut focus_visible = false;
+        let subtab = self.collection_subtab;
+        let act_idx = self.collection_act_idx;
+        let scroll_pending = self.collection_scroll_pending;
 
-                        p.text(
-                            Pos2::new(rect.left() + 62.0, rect.top() + 24.0),
-                            Align2::LEFT_CENTER,
-                            &entry.item.title,
-                            FontId::proportional(16.0),
+        // Virtualized scrolling: only visible rows are laid out & only visible posters are decoded
+        let mut scroll_area = ScrollArea::vertical().id_salt(("collection_scroll", subtab));
+        if scroll_pending {
+            let target_offset = (focus_idx as f32 * ROW_STRIDE - 140.0).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(target_offset);
+        }
+
+        scroll_area.show_rows(ui, ROW_STRIDE, active_len, |ui, row_range| {
+            ui.set_min_width(ui.available_width());
+            let ids = if subtab == 0 {
+                &self.cached_watchlist_ids
+            } else {
+                &self.cached_watched_ids
+            };
+            for idx in row_range {
+                let Some(id) = ids.get(idx) else { continue };
+                let Some(entry) = self.state.tracked.get(id) else {
+                    continue;
+                };
+                let row_focused = allow_keys && focus_idx == idx;
+                if row_focused {
+                    focus_visible = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0);
+                    let row_w = ui.available_width() - 96.0;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, ROW_H), Sense::click());
+                    if row_focused && scroll_pending {
+                        resp.scroll_to_me(Some(Align::Center));
+                    }
+                    let p = ui.painter();
+                    let fill = if row_focused {
+                        Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), 38)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 12)
+                    };
+                    let stroke = if row_focused {
+                        Stroke::new(2.0_f32, primary)
+                    } else {
+                        Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        )
+                    };
+                    p.rect_filled(rect, CornerRadius::same(14), fill);
+                    p.rect_stroke(rect, CornerRadius::same(14), stroke, StrokeKind::Inside);
+
+                    // Mini poster (only requested for visible rows!)
+                    let poster_r = Rect::from_min_size(
+                        Pos2::new(rect.left() + 12.0, rect.top() + 8.0),
+                        Vec2::new(38.0, 56.0),
+                    );
+                    if let Some(tex) =
+                        self.images
+                            .get_or_request(&entry.item.poster_url, ImgKind::Poster, ctx)
+                    {
+                        p.image(
+                            tex.id(),
+                            poster_r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
-                        let mut sub = format!(
-                            "{} · {}",
-                            entry.item.media_type.label(),
-                            entry.item.year
-                        );
-                        if let Some(r) = entry.user_rating {
-                            sub.push_str(&format!(" · Rated ★ {r}/10"));
-                        }
-                        if entry.synced_trakt {
-                            sub.push_str(" · Trakt ✓");
-                        }
-                        if entry.synced_simkl {
-                            sub.push_str(" · Simkl ✓");
-                        }
-                        p.text(
-                            Pos2::new(rect.left() + 62.0, rect.top() + 47.0),
-                            Align2::LEFT_CENTER,
-                            sub,
-                            FontId::proportional(12.5),
-                            Color32::from_rgb(168, 182, 200),
-                        );
+                    } else {
+                        p.rect_filled(poster_r, CornerRadius::same(6), theme.card_tint());
+                    }
 
-                        // Right action pills
-                        let labels = [
-                            "Details & 4K",
-                            if self.collection_subtab == 0 {
-                                "Mark Watched"
+                    p.text(
+                        Pos2::new(rect.left() + 62.0, rect.top() + 24.0),
+                        Align2::LEFT_CENTER,
+                        &entry.item.title,
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    );
+                    let mut sub = format!(
+                        "{} · {}",
+                        entry.item.media_type.label(),
+                        entry.item.year
+                    );
+                    if let Some(r) = entry.user_rating {
+                        sub.push_str(&format!(" · Rated ★ {r}/10"));
+                    }
+                    if entry.synced_trakt {
+                        sub.push_str(" · Trakt ✓");
+                    }
+                    if entry.synced_simkl {
+                        sub.push_str(" · Simkl ✓");
+                    }
+                    p.text(
+                        Pos2::new(rect.left() + 62.0, rect.top() + 47.0),
+                        Align2::LEFT_CENTER,
+                        sub,
+                        FontId::proportional(12.5),
+                        Color32::from_rgb(168, 182, 200),
+                    );
+
+                    // Right action pills
+                    let labels = [
+                        "Details",
+                        if subtab == 0 {
+                            "Mark Watched"
+                        } else {
+                            "Move to Watchlist"
+                        },
+                        "Remove",
+                    ];
+                    let mut x_right = rect.right() - 14.0;
+                    for (a_idx, a_lbl) in labels.iter().enumerate().rev() {
+                        let w = 122.0;
+                        let btn_r = Rect::from_min_max(
+                            Pos2::new(x_right - w, rect.center().y - 15.0),
+                            Pos2::new(x_right, rect.center().y + 15.0),
+                        );
+                        let sub_f = row_focused && act_idx == a_idx;
+                        let b_col = if a_idx == 2 {
+                            theme.pass_color()
+                        } else {
+                            primary
+                        };
+                        p.rect_filled(
+                            btn_r,
+                            CornerRadius::same(9),
+                            if sub_f {
+                                Color32::from_rgba_unmultiplied(
+                                    b_col.r(),
+                                    b_col.g(),
+                                    b_col.b(),
+                                    92,
+                                )
                             } else {
-                                "Move to Watchlist"
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
                             },
-                            "Remove",
-                        ];
-                        let mut x_right = rect.right() - 14.0;
-                        for (a_idx, a_lbl) in labels.iter().enumerate().rev() {
-                            let w = 122.0;
-                            let btn_r = Rect::from_min_max(
-                                Pos2::new(x_right - w, rect.center().y - 15.0),
-                                Pos2::new(x_right, rect.center().y + 15.0),
-                            );
-                            let sub_f = row_focused && self.collection_act_idx == a_idx;
-                            let b_col = if a_idx == 2 {
-                                theme.pass_color()
-                            } else {
-                                primary
-                            };
-                            p.rect_filled(
+                        );
+                        if sub_f {
+                            p.rect_stroke(
                                 btn_r,
                                 CornerRadius::same(9),
-                                if sub_f {
-                                    Color32::from_rgba_unmultiplied(
-                                        b_col.r(),
-                                        b_col.g(),
-                                        b_col.b(),
-                                        92,
-                                    )
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                                },
+                                Stroke::new(1.8_f32, b_col),
+                                StrokeKind::Inside,
                             );
-                            if sub_f {
-                                p.rect_stroke(
-                                    btn_r,
-                                    CornerRadius::same(9),
-                                    Stroke::new(1.8_f32, b_col),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            p.text(
-                                btn_r.center(),
-                                Align2::CENTER_CENTER,
-                                *a_lbl,
-                                FontId::proportional(12.0),
-                                Color32::WHITE,
-                            );
-                            if ui
-                                .interact(
-                                    btn_r,
-                                    egui::Id::new(("col_act", idx, a_idx)),
-                                    Sense::click(),
-                                )
-                                .clicked()
-                            {
-                                trigger_act = Some((idx, a_idx));
-                            }
-                            x_right -= w + 8.0;
                         }
+                        p.text(
+                            btn_r.center(),
+                            Align2::CENTER_CENTER,
+                            *a_lbl,
+                            FontId::proportional(12.0),
+                            Color32::WHITE,
+                        );
+                        if ui
+                            .interact(
+                                btn_r,
+                                egui::Id::new(("col_act", idx, a_idx)),
+                                Sense::click(),
+                            )
+                            .clicked()
+                        {
+                            trigger_act = Some((idx, a_idx));
+                        }
+                        x_right -= w + 8.0;
+                    }
 
-                        if resp.clicked() {
-                            trigger_act = Some((idx, 0));
-                        }
-                    });
-                    ui.add_space(7.0);
-                }
-                ui.add_space(28.0);
-            });
+                    if resp.clicked() {
+                        trigger_act = Some((idx, 0));
+                    }
+                });
+                ui.add_space(ROW_GAP);
+            }
+        });
+        if scroll_pending && focus_visible {
+            self.collection_scroll_pending = false;
+        }
 
         if let Some((e_idx, a_idx)) = trigger_act {
-            if let Some(target) = entries.get(e_idx).cloned() {
+            let target_id = if self.collection_subtab == 0 {
+                self.cached_watchlist_ids.get(e_idx).cloned()
+            } else {
+                self.cached_watched_ids.get(e_idx).cloned()
+            };
+            if let Some(target) = target_id.and_then(|id| self.state.tracked.get(&id).cloned()) {
                 match a_idx {
                     0 => {
                         self.detail_btn_idx = 0;
-                        self.modal = ModalState::Details(target.item);
+                        self.modal = ModalState::Details(Box::new(target.item));
                     }
                     1 => {
                         let new_act = if target.action == SwipeAction::ToWatch {
@@ -2272,6 +2735,7 @@ impl SwayApp {
                             cur.action = new_act;
                             cur.updated_at_ms = Utc::now().timestamp_millis();
                         }
+                        self.mark_tracked_dirty();
                         let op = if new_act == SwipeAction::Watched {
                             SyncOpType::AddWatched
                         } else {
@@ -2286,6 +2750,7 @@ impl SwayApp {
                     }
                     2 => {
                         self.state.tracked.remove(&target.item.id);
+                        self.mark_tracked_dirty();
                         let rem_op = if target.action == SwipeAction::Watched {
                             SyncOpType::RemoveWatched
                         } else {
@@ -2311,13 +2776,16 @@ impl SwayApp {
         let allow_keys = !self.top_rail_focused && matches!(self.modal, ModalState::None);
 
         let mut act: Option<usize> = None;
-        if allow_keys {
+        if allow_keys && !self.key_consumed {
             ctx.input(|i| {
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowDown) {
                     self.sync_focus = (self.sync_focus + 1).min(3);
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::ArrowLeft) {
                     self.sync_focus = self.sync_focus.saturating_sub(1);
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::ArrowUp) {
+                    self.key_consumed = true;
                     if self.sync_focus == 0 {
                         self.top_rail_focused = true;
                     } else {
@@ -2325,6 +2793,7 @@ impl SwayApp {
                     }
                 } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                     act = Some(self.sync_focus);
+                    self.key_consumed = true;
                 }
             });
         }
@@ -2404,11 +2873,13 @@ impl SwayApp {
         );
 
         // Right Phone Companion QR Card
-        let comp_url = self
-            .companion
-            .current_url()
-            .unwrap_or_else(|| "http://192.168.1.200:8766".into());
-        let qr_tex = self.qr_texture(ctx, &comp_url);
+        let comp_url_opt = self.companion.current_url();
+        let qr_tex = comp_url_opt
+            .as_deref()
+            .and_then(|u| self.qr_texture(ctx, u));
+        let display_comp_url = comp_url_opt
+            .as_deref()
+            .map(|u| u.split("/?").next().unwrap_or(u).to_string());
 
         let mut r_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_r));
         egui::Frame::NONE
@@ -2449,14 +2920,24 @@ impl SwayApp {
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                             Color32::WHITE,
                         );
+                    } else {
+                        ui.add_space(40.0);
+                        ui.label(
+                            RichText::new("Connect TV to Wi-Fi / Ethernet to enable Phone Companion")
+                                .font(FontId::proportional(13.0))
+                                .color(Color32::from_rgb(172, 186, 204)),
+                        );
+                        ui.add_space(40.0);
                     }
                     ui.add_space(14.0);
-                    ui.label(
-                        RichText::new(&comp_url)
-                            .font(FontId::proportional(13.5))
-                            .strong()
-                            .color(primary),
-                    );
+                    if let Some(disp) = display_comp_url {
+                        ui.label(
+                            RichText::new(&disp)
+                                .font(FontId::proportional(13.5))
+                                .strong()
+                                .color(primary),
+                        );
+                    }
                 });
             });
 
@@ -2464,9 +2945,30 @@ impl SwayApp {
             match code_act {
                 0 => {
                     if trakt_conn {
+                        let cid = self.state.credentials.trakt_client_id.clone();
+                        let csec = self.state.credentials.trakt_client_secret.clone();
+                        let acc = self.state.credentials.trakt_access_token.clone();
+                        let ref_tok = self.state.credentials.trakt_refresh_token.clone();
+                        std::thread::spawn(move || {
+                            if !acc.is_empty() {
+                                let _ = sync::trakt_revoke_token(&cid, &csec, &acc);
+                            }
+                            if !ref_tok.is_empty() {
+                                let _ = sync::trakt_revoke_token(&cid, &csec, &ref_tok);
+                            }
+                        });
                         self.state.credentials.trakt_access_token.clear();
                         self.state.credentials.trakt_refresh_token.clear();
                         self.state.credentials.trakt_username.clear();
+                        self.state.credentials.trakt_last_sync_ms = 0;
+                        self.trakt_auth_gen = self.trakt_auth_gen.wrapping_add(1);
+                        self.state
+                            .pending_ops
+                            .retain(|op| op.provider != SyncProvider::Trakt);
+                        for entry in self.state.tracked.values_mut() {
+                            entry.synced_trakt = false;
+                        }
+                        self.sync_companion_creds();
                         self.persist();
                         self.show_toast("Disconnected Trakt", None);
                     } else {
@@ -2479,6 +2981,15 @@ impl SwayApp {
                         self.state.credentials.simkl_access_token.clear();
                         self.state.credentials.simkl_refresh_token.clear();
                         self.state.credentials.simkl_username.clear();
+                        self.state.credentials.simkl_last_sync_ms = 0;
+                        self.simkl_auth_gen = self.simkl_auth_gen.wrapping_add(1);
+                        self.state
+                            .pending_ops
+                            .retain(|op| op.provider != SyncProvider::Simkl);
+                        for entry in self.state.tracked.values_mut() {
+                            entry.synced_simkl = false;
+                        }
+                        self.sync_companion_creds();
                         self.persist();
                         self.show_toast("Disconnected Simkl", None);
                     } else {
@@ -2564,31 +3075,40 @@ impl SwayApp {
         const TOTAL_ITEMS: usize = 18; // 0..6 themes + 12 settings rows
 
         let mut chosen: Option<usize> = None;
-        if allow_keys {
+        if allow_keys && !self.key_consumed {
             ctx.input(|i| {
                 if i.key_pressed(Key::ArrowDown) {
+                    self.key_consumed = true;
                     if self.settings_focus < 3 {
                         self.settings_focus += 3;
+                    } else if self.settings_focus < 6 {
+                        self.settings_focus = 6;
                     } else {
                         self.settings_focus = (self.settings_focus + 1).min(TOTAL_ITEMS - 1);
                     }
                 } else if i.key_pressed(Key::ArrowUp) {
-                    if self.settings_focus == 0 {
+                    self.key_consumed = true;
+                    if self.settings_focus < 3 {
                         self.top_rail_focused = true;
-                    } else if (3..6).contains(&self.settings_focus) {
+                    } else if self.settings_focus < 6 {
                         self.settings_focus -= 3;
+                    } else if self.settings_focus == 6 {
+                        self.settings_focus = 3;
                     } else {
-                        self.settings_focus = self.settings_focus.saturating_sub(1);
+                        self.settings_focus -= 1;
                     }
                 } else if i.key_pressed(Key::ArrowRight) && self.settings_focus < 5 {
                     self.settings_focus += 1;
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::ArrowLeft)
                     && self.settings_focus > 0
                     && self.settings_focus < 6
                 {
                     self.settings_focus -= 1;
+                    self.key_consumed = true;
                 } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                     chosen = Some(self.settings_focus);
+                    self.key_consumed = true;
                 }
             });
         }
@@ -2600,7 +3120,7 @@ impl SwayApp {
                 ui.horizontal(|ui| {
                     ui.add_space(48.0);
                     ui.label(
-                        RichText::new("Liquid-Glass Themes & 4K Preferences")
+                        RichText::new("Liquid-Glass Themes & Preferences")
                             .font(self.display_font(26.0))
                             .strong()
                             .color(Color32::WHITE),
@@ -2699,7 +3219,7 @@ impl SwayApp {
                     (8, "Glass Crystal Intensity", s.glass_intensity.label().to_string()),
                     (
                         9,
-                        "4K Cinema Backdrop Blur",
+                        "Cinema Backdrop Blur",
                         if s.backdrop_blur_enabled { "ON" } else { "OFF" }.into(),
                     ),
                     (
@@ -2721,7 +3241,7 @@ impl SwayApp {
                         if s.hide_already_tracked { "ON" } else { "OFF" }.into(),
                     ),
                     (16, "Reset All Passed Titles", "Restore to Deck".into()),
-                    (17, "Support Sway · Buy Me a Coffee", "Show 4K QR Code".into()),
+                    (17, "Support Sway · Buy Me a Coffee", "Show QR Code".into()),
                 ];
 
                 for (r_idx, title, val) in rows {
@@ -2844,6 +3364,7 @@ impl SwayApp {
                     self.state
                         .tracked
                         .retain(|_, v| v.action != SwipeAction::Skipped);
+                    self.mark_tracked_dirty();
                     self.persist();
                     self.spawn_fetch_deck(ctx.clone(), true, 0);
                     self.show_toast("Cleared passed history & refreshed deck", None);
@@ -2861,79 +3382,87 @@ impl SwayApp {
     // ========================================================================
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
-        let modal_clone = self.modal.clone();
-        match modal_clone {
+        if matches!(self.modal, ModalState::None) {
+            return;
+        }
+        let modal_owned = std::mem::replace(&mut self.modal, ModalState::None);
+        match modal_owned {
             ModalState::None => {}
 
             ModalState::Filters => {
                 let theme = self.state.settings.theme_preset;
                 let primary = theme.primary();
                 let mut reload = false;
+                let mut search_changed = false;
                 let mut close_now = false;
 
-                ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowDown) {
-                        self.filter_row = (self.filter_row + 1).min(4);
-                    } else if i.key_pressed(Key::ArrowUp) {
-                        self.filter_row = self.filter_row.saturating_sub(1);
-                    } else if i.key_pressed(Key::ArrowRight) {
-                        match self.filter_row {
-                            0 => {
-                                let pos = MediaType::ALL
-                                    .iter()
-                                    .position(|&m| m == self.media_type)
-                                    .unwrap_or(0);
-                                self.media_type = MediaType::ALL[(pos + 1) % MediaType::ALL.len()];
-                                reload = true;
+                if !self.key_consumed {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::ArrowDown) {
+                            self.filter_row = (self.filter_row + 1).min(4);
+                        } else if i.key_pressed(Key::ArrowUp) {
+                            self.filter_row = self.filter_row.saturating_sub(1);
+                        } else if i.key_pressed(Key::ArrowRight) {
+                            match self.filter_row {
+                                0 => {
+                                    let pos = MediaType::ALL
+                                        .iter()
+                                        .position(|&m| m == self.media_type)
+                                        .unwrap_or(0);
+                                    self.media_type =
+                                        MediaType::ALL[(pos + 1) % MediaType::ALL.len()];
+                                    reload = true;
+                                }
+                                1 => {
+                                    let pos = FeedCategory::ALL
+                                        .iter()
+                                        .position(|&c| c == self.category)
+                                        .unwrap_or(0);
+                                    self.category =
+                                        FeedCategory::ALL[(pos + 1) % FeedCategory::ALL.len()];
+                                    reload = true;
+                                }
+                                2 => {
+                                    self.genre_idx = (self.genre_idx + 1) % SUPPORTED_GENRES.len();
+                                    reload = true;
+                                }
+                                _ => {}
                             }
-                            1 => {
-                                let pos = FeedCategory::ALL
-                                    .iter()
-                                    .position(|&c| c == self.category)
-                                    .unwrap_or(0);
-                                self.category =
-                                    FeedCategory::ALL[(pos + 1) % FeedCategory::ALL.len()];
-                                reload = true;
+                        } else if i.key_pressed(Key::ArrowLeft) {
+                            match self.filter_row {
+                                0 => {
+                                    let pos = MediaType::ALL
+                                        .iter()
+                                        .position(|&m| m == self.media_type)
+                                        .unwrap_or(0);
+                                    self.media_type = MediaType::ALL
+                                        [(pos + MediaType::ALL.len() - 1) % MediaType::ALL.len()];
+                                    reload = true;
+                                }
+                                1 => {
+                                    let pos = FeedCategory::ALL
+                                        .iter()
+                                        .position(|&c| c == self.category)
+                                        .unwrap_or(0);
+                                    self.category = FeedCategory::ALL
+                                        [(pos + FeedCategory::ALL.len() - 1) % FeedCategory::ALL.len()];
+                                    reload = true;
+                                }
+                                2 => {
+                                    self.genre_idx = (self.genre_idx + SUPPORTED_GENRES.len() - 1)
+                                        % SUPPORTED_GENRES.len();
+                                    reload = true;
+                                }
+                                _ => {}
                             }
-                            2 => {
-                                self.genre_idx = (self.genre_idx + 1) % SUPPORTED_GENRES.len();
-                                reload = true;
-                            }
-                            _ => {}
+                        } else if (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
+                            && self.filter_row == 4
+                        {
+                            close_now = true;
+                            self.key_consumed = true;
                         }
-                    } else if i.key_pressed(Key::ArrowLeft) {
-                        match self.filter_row {
-                            0 => {
-                                let pos = MediaType::ALL
-                                    .iter()
-                                    .position(|&m| m == self.media_type)
-                                    .unwrap_or(0);
-                                self.media_type = MediaType::ALL
-                                    [(pos + MediaType::ALL.len() - 1) % MediaType::ALL.len()];
-                                reload = true;
-                            }
-                            1 => {
-                                let pos = FeedCategory::ALL
-                                    .iter()
-                                    .position(|&c| c == self.category)
-                                    .unwrap_or(0);
-                                self.category = FeedCategory::ALL
-                                    [(pos + FeedCategory::ALL.len() - 1) % FeedCategory::ALL.len()];
-                                reload = true;
-                            }
-                            2 => {
-                                self.genre_idx = (self.genre_idx + SUPPORTED_GENRES.len() - 1)
-                                    % SUPPORTED_GENRES.len();
-                                reload = true;
-                            }
-                            _ => {}
-                        }
-                    } else if (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
-                        && self.filter_row == 4
-                    {
-                        close_now = true;
-                    }
-                });
+                    });
+                }
 
                 self.modal_backdrop_window(ctx, "filters_modal", 560.0, |this, ui| {
                     ui.label(
@@ -2947,7 +3476,7 @@ impl SwayApp {
                     // Row 0: Media Type
                     ui.label(
                         RichText::new(if this.filter_row == 0 {
-                            "▸ Content Type"
+                            "▶ Content Type"
                         } else {
                             "Content Type"
                         })
@@ -2973,7 +3502,7 @@ impl SwayApp {
                     // Row 1: Category
                     ui.label(
                         RichText::new(if this.filter_row == 1 {
-                            "▸ Discovery Feed"
+                            "▶ Discovery Feed"
                         } else {
                             "Discovery Feed"
                         })
@@ -2999,7 +3528,7 @@ impl SwayApp {
                     // Row 2: Genre
                     ui.label(
                         RichText::new(if this.filter_row == 2 {
-                            "▸ Genre"
+                            "▶ Genre"
                         } else {
                             "Genre"
                         })
@@ -3022,10 +3551,10 @@ impl SwayApp {
                     });
                     ui.add_space(12.0);
 
-                    // Row 3: Live Search
+                    // Row 3: Live Search (debounced to avoid spawning a network fetch per keystroke)
                     ui.label(
                         RichText::new(if this.filter_row == 3 {
-                            "▸ Search Title"
+                            "▶ Search Title"
                         } else {
                             "Search Title"
                         })
@@ -3040,17 +3569,23 @@ impl SwayApp {
                         r.request_focus();
                     }
                     if r.changed() {
-                        reload = true;
+                        search_changed = true;
                     }
                     ui.add_space(14.0);
 
                     ui.horizontal(|ui| {
-                        if Self::action_dock_pill(ui, "Apply & Return to Deck", primary, this.filter_row == 4) {
+                        if Self::action_dock_pill(
+                            ui,
+                            "Apply & Return to Deck",
+                            primary,
+                            this.filter_row == 4,
+                        ) {
                             close_now = true;
                         }
                         if !this.search_query.is_empty() {
                             ui.add_space(8.0);
-                            if Self::action_dock_pill(ui, "Clear Search", theme.pass_color(), false) {
+                            if Self::action_dock_pill(ui, "Clear Search", theme.pass_color(), false)
+                            {
                                 this.search_query.clear();
                                 reload = true;
                             }
@@ -3059,10 +3594,22 @@ impl SwayApp {
                 });
 
                 if reload {
+                    self.pending_search_at = None;
                     self.spawn_fetch_deck(ctx.clone(), true, 0);
+                } else if search_changed {
+                    self.pending_search_at = Some(Instant::now());
+                    ctx.request_repaint_after(SEARCH_DEBOUNCE);
                 }
                 if close_now {
-                    self.modal = ModalState::None;
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, Key::Enter);
+                        i.consume_key(egui::Modifiers::NONE, Key::Space);
+                    });
+                    if self.pending_search_at.take().is_some() {
+                        self.spawn_fetch_deck(ctx.clone(), true, 0);
+                    }
+                } else {
+                    self.modal = ModalState::Filters;
                 }
             }
 
@@ -3076,29 +3623,33 @@ impl SwayApp {
                     .and_then(|e| e.user_rating)
                     .unwrap_or(8);
 
+                // Top row: 0=Trailer, 1=Watchlist, 2=Watched, 3=Pass, 4=Close
+                // Bottom row: 5=Rating 1..=10
                 let mut trigger: Option<usize> = None;
                 let mut rating_delta: i32 = 0;
-                ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowRight) {
-                        if self.detail_btn_idx == 4 {
-                            rating_delta = 1;
-                        } else {
-                            self.detail_btn_idx = (self.detail_btn_idx + 1).min(5);
+                if !self.key_consumed {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::ArrowRight) {
+                            if self.detail_btn_idx == 5 {
+                                rating_delta = 1;
+                            } else {
+                                self.detail_btn_idx = (self.detail_btn_idx + 1).min(4);
+                            }
+                        } else if i.key_pressed(Key::ArrowLeft) {
+                            if self.detail_btn_idx == 5 {
+                                rating_delta = -1;
+                            } else {
+                                self.detail_btn_idx = self.detail_btn_idx.saturating_sub(1);
+                            }
+                        } else if i.key_pressed(Key::ArrowDown) {
+                            self.detail_btn_idx = 5;
+                        } else if i.key_pressed(Key::ArrowUp) && self.detail_btn_idx == 5 {
+                            self.detail_btn_idx = 0;
+                        } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
+                            trigger = Some(self.detail_btn_idx);
                         }
-                    } else if i.key_pressed(Key::ArrowLeft) {
-                        if self.detail_btn_idx == 4 {
-                            rating_delta = -1;
-                        } else {
-                            self.detail_btn_idx = self.detail_btn_idx.saturating_sub(1);
-                        }
-                    } else if i.key_pressed(Key::ArrowDown) {
-                        self.detail_btn_idx = 4;
-                    } else if i.key_pressed(Key::ArrowUp) && self.detail_btn_idx >= 4 {
-                        self.detail_btn_idx = 0;
-                    } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                        trigger = Some(self.detail_btn_idx);
-                    }
-                });
+                    });
+                }
 
                 self.modal_backdrop_window(ctx, "details_modal", 660.0, |this, ui| {
                     ui.horizontal(|ui| {
@@ -3167,9 +3718,11 @@ impl SwayApp {
 
                     ui.add_space(16.0);
                     ui.horizontal_wrapped(|ui| {
-                        if Self::action_dock_pill(
+                        if Self::action_dock_pill_with_icon(
                             ui,
-                            "▶ Watch Trailer",
+                            PillIcon::Play,
+                            "Watch Trailer",
+                            PillIcon::None,
                             primary,
                             this.detail_btn_idx == 0,
                         ) {
@@ -3185,9 +3738,11 @@ impl SwayApp {
                             trigger = Some(1);
                         }
                         ui.add_space(6.0);
-                        if Self::action_dock_pill(
+                        if Self::action_dock_pill_with_icon(
                             ui,
-                            "Watched ✓",
+                            PillIcon::None,
+                            "Watched",
+                            PillIcon::Check,
                             theme.watched_color(),
                             this.detail_btn_idx == 2,
                         ) {
@@ -3207,9 +3762,9 @@ impl SwayApp {
                             ui,
                             "Close",
                             Color32::from_rgb(160, 174, 192),
-                            this.detail_btn_idx == 5,
+                            this.detail_btn_idx == 4,
                         ) {
-                            trigger = Some(5);
+                            trigger = Some(4);
                         }
                     });
 
@@ -3222,9 +3777,9 @@ impl SwayApp {
                             ui,
                             &rate_lbl,
                             Color32::from_rgb(245, 196, 81),
-                            this.detail_btn_idx == 4,
+                            this.detail_btn_idx == 5,
                         ) {
-                            trigger = Some(4);
+                            trigger = Some(5);
                         }
                     });
                 });
@@ -3236,7 +3791,7 @@ impl SwayApp {
                         .tracked
                         .entry(item.id.clone())
                         .or_insert_with(|| TrackedEntry {
-                            item: item.clone(),
+                            item: (*item).clone(),
                             action: SwipeAction::Watched,
                             updated_at_ms: Utc::now().timestamp_millis(),
                             user_rating: Some(next_r),
@@ -3244,31 +3799,47 @@ impl SwayApp {
                             synced_simkl: false,
                         });
                     entry.user_rating = Some(next_r);
+                    self.mark_tracked_dirty();
                     self.persist();
                 }
 
+                let mut keep_open = true;
                 if let Some(t_id) = trigger {
                     match t_id {
                         0 => self.start_trailer_playback(ctx, &item),
                         1 => {
-                            self.modal = ModalState::None;
-                            self.apply_swipe(ctx, item, SwipeAction::ToWatch);
+                            keep_open = false;
+                            self.apply_swipe(ctx, (*item).clone(), SwipeAction::ToWatch);
                         }
                         2 => {
-                            self.modal = ModalState::None;
-                            self.apply_swipe(ctx, item, SwipeAction::Watched);
+                            keep_open = false;
+                            self.apply_swipe(ctx, (*item).clone(), SwipeAction::Watched);
                         }
                         3 => {
-                            self.modal = ModalState::None;
-                            self.apply_swipe(ctx, item, SwipeAction::Skipped);
+                            keep_open = false;
+                            self.apply_swipe(ctx, (*item).clone(), SwipeAction::Skipped);
                         }
-                        4 => {
+                        5 => {
                             let r = self
                                 .state
                                 .tracked
                                 .get(&item.id)
                                 .and_then(|e| e.user_rating)
-                                .unwrap_or(8);
+                                .unwrap_or(cur_rating);
+                            let entry = self
+                                .state
+                                .tracked
+                                .entry(item.id.clone())
+                                .or_insert_with(|| TrackedEntry {
+                                    item: (*item).clone(),
+                                    action: SwipeAction::Watched,
+                                    updated_at_ms: Utc::now().timestamp_millis(),
+                                    user_rating: Some(r),
+                                    synced_trakt: false,
+                                    synced_simkl: false,
+                                });
+                            entry.user_rating = Some(r);
+                            self.mark_tracked_dirty();
                             self.enqueue_sync_op(&item, SyncOpType::Rate, Some(r), ctx);
                             self.persist();
                             self.show_toast(
@@ -3277,9 +3848,12 @@ impl SwayApp {
                             );
                         }
                         _ => {
-                            self.modal = ModalState::None;
+                            keep_open = false;
                         }
                     }
+                }
+                if keep_open {
+                    self.modal = ModalState::Details(item);
                 }
             }
 
@@ -3287,11 +3861,13 @@ impl SwayApp {
                 let primary = self.state.settings.theme_preset.primary();
                 let qr = self.qr_texture(ctx, &sess.verification_url);
                 let mut cancel = false;
-                ctx.input(|i| {
-                    if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                        cancel = true;
-                    }
-                });
+                if !self.key_consumed {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
+                            cancel = true;
+                        }
+                    });
+                }
 
                 self.modal_backdrop_window(ctx, "device_auth_modal", 460.0, |this, ui| {
                     ui.vertical_centered(|ui| {
@@ -3346,8 +3922,8 @@ impl SwayApp {
                     });
                 });
 
-                if cancel {
-                    self.modal = ModalState::None;
+                if !cancel {
+                    self.modal = ModalState::DeviceAuth(sess);
                 }
             }
 
@@ -3355,11 +3931,13 @@ impl SwayApp {
                 let primary = self.state.settings.theme_preset.primary();
                 let qr = self.qr_texture(ctx, "https://buymeacoffee.com/burbsklopek");
                 let mut close = false;
-                ctx.input(|i| {
-                    if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                        close = true;
-                    }
-                });
+                if !self.key_consumed {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
+                            close = true;
+                        }
+                    });
+                }
 
                 self.modal_backdrop_window(ctx, "coffee_modal", 420.0, |this, ui| {
                     ui.vertical_centered(|ui| {
@@ -3398,8 +3976,8 @@ impl SwayApp {
                     });
                 });
 
-                if close {
-                    self.modal = ModalState::None;
+                if !close {
+                    self.modal = ModalState::BuyMeACoffee;
                 }
             }
 
@@ -3410,15 +3988,17 @@ impl SwayApp {
                 let ui_state = self.update_ui.clone();
 
                 let mut btn_act: Option<usize> = None;
-                ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowRight) {
-                        self.updater_btn_idx = (self.updater_btn_idx + 1).min(1);
-                    } else if i.key_pressed(Key::ArrowLeft) {
-                        self.updater_btn_idx = self.updater_btn_idx.saturating_sub(1);
-                    } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                        btn_act = Some(self.updater_btn_idx);
-                    }
-                });
+                if !self.key_consumed {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::ArrowRight) {
+                            self.updater_btn_idx = (self.updater_btn_idx + 1).min(1);
+                        } else if i.key_pressed(Key::ArrowLeft) {
+                            self.updater_btn_idx = self.updater_btn_idx.saturating_sub(1);
+                        } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
+                            btn_act = Some(self.updater_btn_idx);
+                        }
+                    });
+                }
 
                 self.modal_backdrop_window(ctx, "sway_updater_modal", 520.0, |this, ui| {
                     ui.label(
@@ -3596,9 +4176,10 @@ impl SwayApp {
                     });
                 });
 
+                let mut close_updater = false;
                 if let Some(b) = btn_act {
                     if b == 1 {
-                        self.modal = ModalState::None;
+                        close_updater = true;
                     } else {
                         match ui_state {
                             UpdateUiState::Available(info) => {
@@ -3613,6 +4194,9 @@ impl SwayApp {
                             }
                         }
                     }
+                }
+                if !close_updater {
+                    self.modal = ModalState::Updater;
                 }
             }
         }
@@ -3674,10 +4258,11 @@ impl SwayApp {
             self.toast = None;
             return;
         }
-        ctx.request_repaint();
         let alpha_f = if elapsed > 2.1 {
+            ctx.request_repaint();
             ((2.6 - elapsed) / 0.5).clamp(0.0, 1.0)
         } else {
+            ctx.request_repaint_after(Duration::from_secs_f32((2.1 - elapsed).max(0.016)));
             1.0
         };
         let theme = self.state.settings.theme_preset;
@@ -3691,7 +4276,7 @@ impl SwayApp {
 
         egui::Area::new(egui::Id::new("sway_toast_pill"))
             .order(egui::Order::Tooltip)
-            .anchor(Align2::LEFT_BOTTOM, Vec2::new(48.0, -22.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
             .interactable(false)
             .show(ctx, |ui| {
                 egui::Frame::NONE
@@ -3716,6 +4301,26 @@ impl SwayApp {
                     });
             });
     }
+
+    fn sync_tv_viewport_scale(ctx: &egui::Context) {
+        let (sz, cur_ppp) = ctx.input(|i| {
+            let rect = i.viewport().inner_rect.unwrap_or_else(|| i.screen_rect());
+            (rect.size(), i.pixels_per_point())
+        });
+        if sz.x > 64.0 && sz.y > 64.0 {
+            let target = compute_tv_pixels_per_point(sz.x * cur_ppp, sz.y * cur_ppp);
+            if (target - cur_ppp).abs() > 0.015 {
+                ctx.set_pixels_per_point(target);
+            }
+        }
+    }
+}
+
+pub(crate) fn compute_tv_pixels_per_point(phys_w: f32, phys_h: f32) -> f32 {
+    if phys_w <= 0.0 || phys_h <= 0.0 {
+        return 2.0;
+    }
+    (phys_w / 960.0).min(phys_h / 540.0).clamp(1.0, 4.0)
 }
 
 impl eframe::App for SwayApp {
@@ -3730,10 +4335,34 @@ impl eframe::App for SwayApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Guard against egui multi-pass discard frames replaying the same keypress
+        // after a modal opens or closes within the same input frame (identical input.time).
+        let input_time = ctx.input(|i| i.time);
+        if input_time != self.last_input_time {
+            self.last_input_time = input_time;
+            self.key_consumed = false;
+        }
+        // Keep egui's internal widget keyboard focus disabled outside the Filter search TextEdit,
+        // otherwise Enter/Space synthesizes FAKE_PRIMARY_CLICKED on background widgets behind modals.
+        if !(matches!(self.modal, ModalState::Filters) && self.filter_row == 3) {
+            if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(focused_id));
+            }
+        }
+        Self::sync_tv_viewport_scale(ctx);
         self.images.poll(ctx);
         self.drain_events(ctx);
+        if let Some(ts) = self.pending_search_at {
+            if ts.elapsed() >= SEARCH_DEBOUNCE {
+                self.pending_search_at = None;
+                self.spawn_fetch_deck(ctx.clone(), true, 0);
+            } else {
+                ctx.request_repaint_after(SEARCH_DEBOUNCE.saturating_sub(ts.elapsed()));
+            }
+        }
         self.poll_active_device_auth(ctx);
         self.handle_back_and_menu(ctx);
+        self.ensure_collection_cache();
 
         let screen = ctx.screen_rect();
         self.draw_backdrop_stage(ctx, screen);
